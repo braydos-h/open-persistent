@@ -1,0 +1,128 @@
+import type { HostPort } from "../core/ports.js"
+import type { GoalContract } from "../core/types.js"
+import { ADMISSIBLE_STATES } from "../core/types.js"
+import { recordHistory, transition, withStop } from "../core/goal-contract.js"
+import type { RunStore } from "./store.js"
+
+export interface RecoveryPlan {
+  readonly runID: string
+  readonly action: "resume" | "pause" | "cancel" | "keep"
+  readonly reason: string
+  readonly contract: GoalContract
+  /** Operations that were in flight when the process died. They are aborted, never replayed. */
+  readonly abortedOperations: readonly string[]
+}
+
+export interface RecoveryDeps {
+  readonly host: HostPort
+  readonly store: RunStore
+  readonly now: number
+  readonly leaseMs: number
+  readonly log: (message: string, data?: Record<string, unknown>) => void
+}
+
+const ACTIVE_STATES = new Set<string>([
+  ...ADMISSIBLE_STATES,
+  "RESTING",
+  "WAITING_FOR_APPROVAL",
+  "WAITING_FOR_INPUT",
+  "RETRYING",
+  "RECOVERING",
+])
+
+/**
+ * Reconcile durable state with the real world after a restart.
+ *
+ * Rules:
+ * - A run whose session no longer exists is cancelled.
+ * - An operation recorded as an intent but never committed is aborted. Side-effectful work is
+ *   never replayed: recovery only ever admits a *fresh* continuation that asks the model to
+ *   re-check the current state.
+ * - A run that was active in an earlier process is paused unless `autoResumeAfterRestart` is set.
+ * - A run whose lease is still held by a live owner is left alone (single-controller guarantee).
+ */
+export async function planRecovery(deps: RecoveryDeps): Promise<readonly RecoveryPlan[]> {
+  const { host, store, now, leaseMs } = deps
+  const plans: RecoveryPlan[] = []
+  const runs = await store.list()
+
+  for (const contract of runs) {
+    if (contract.state === "CANCELLED") continue
+    const session = await host.sessionInfo(contract.sessionID)
+    if (!session) {
+      const cancelled = withStop(transition(contract, "CANCELLED", "the session no longer exists", now), {
+        code: "cancelled",
+        message: "the session no longer exists",
+        at: now,
+      })
+      plans.push({ runID: contract.runID, action: "cancel", reason: "session missing", contract: cancelled, abortedOperations: [] })
+      continue
+    }
+
+    if (!ACTIVE_STATES.has(contract.state)) {
+      // Parked by the user or already terminal: nothing to reconcile.
+      continue
+    }
+
+    if (contract.lease.owner === host.owner) {
+      // Same process: the in-memory runtime is still valid.
+      continue
+    }
+
+    const aborted: string[] = []
+    for (const op of await store.listOperations(contract.runID)) {
+      if (op.state === "intent") {
+        aborted.push(op.opID)
+        await store.putOperation({ ...op, state: "aborted", at: now, detail: { reason: "process restarted before the operation committed" } })
+      }
+    }
+
+    const leaseLive = contract.lease.expiresAt > now
+    if (leaseLive) {
+      // Another controller may still own this run; never steal a live lease.
+      deps.log("skipping recovery: lease is still held", { runID: contract.runID, owner: contract.lease.owner })
+      continue
+    }
+
+    const taken: GoalContract = {
+      ...contract,
+      lease: { owner: host.owner, epoch: contract.lease.epoch + 1, acquiredAt: now, expiresAt: now + leaseMs },
+    }
+
+    if (aborted.length > 0) {
+      const noted = recordHistory(taken, {
+        kind: "recovery",
+        message: `aborted ${aborted.length} in-flight operation(s) instead of replaying them`,
+        data: { operations: aborted },
+      }, now)
+      plans.push(
+        await finish(noted, now, {
+          autoResume: taken.autoResumeAfterRestart,
+          reason: "the process restarted while an operation was in flight",
+        }),
+      )
+      continue
+    }
+
+    plans.push(await finish(taken, now, { autoResume: taken.autoResumeAfterRestart, reason: "the server restarted while the run was active" }))
+  }
+
+  return plans
+}
+
+async function finish(
+  contract: GoalContract,
+  now: number,
+  options: { autoResume: boolean; reason: string },
+): Promise<RecoveryPlan> {
+  if (options.autoResume) {
+    const recovering = transition(contract, "RECOVERING", `${options.reason}; reconciling`, now)
+    return { runID: contract.runID, action: "resume", reason: options.reason, contract: recovering, abortedOperations: [] }
+  }
+  const paused = withStop(transition(contract, "PAUSED", options.reason, now), {
+    code: "paused",
+    message: options.reason,
+    at: now,
+  })
+  return { runID: contract.runID, action: "pause", reason: options.reason, contract: paused, abortedOperations: [] }
+}
