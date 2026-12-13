@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run test
+      - run: npm run build
+
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      # Pinned real OpenCode release. Bump together with docs/COMPATIBILITY.md.
+      - name: Install OpenCode 2.5.1
+        run: |
+          curl -fsSL -o opencode.tar.gz \
+            https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz
+          mkdir -p "$RUNNER_TEMP/opencode"
+          tar xzf opencode.tar.gz -C "$RUNNER_TEMP/opencode"
+          "$RUNNER_TEMP/opencode/opencode" --version
+      - name: Integration tests
+        env:
+          OPENCODE_BIN: ${{ runner.temp }}/opencode/opencode
+        run: npm run test:integration
+      - name: Benchmark (mechanism only, mock model)
+        env:
+          OPENCODE_BIN: ${{ runner.temp }}/opencode/opencode
+        run: npm run bench

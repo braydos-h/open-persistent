@@ -1,0 +1,20 @@
+// Example opencode.jsonc entries for opencode-persistent.
+//
+// 1. Add the plugin (use the package name after `opencode plugin add`, or a local directory).
+// 2. Persistent Mode needs no provider changes: it uses the session's model and OpenCode's own
+//    permission system.
+// 3. Optional: give the reviewer its own model by creating a dedicated agent, or pass
+//    `--reviewer provider/model` to /persistent. The plugin itself never talks to a provider.
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["./.opencode/plugins/opencode-persistent"],
+
+  // Recommended: keep approvals meaningful. Persistent Mode never auto-approves; it waits, and a
+  // denial is remembered for the run.
+  "permissions": [
+    { "action": "edit", "resource": "src/**", "effect": "allow" },
+    { "action": "shell", "resource": "npm test", "effect": "allow" },
+    { "action": "shell", "resource": "npm run typecheck", "effect": "allow" },
+    { "action": "shell", "resource": "*", "effect": "ask" }
+  ]
+}

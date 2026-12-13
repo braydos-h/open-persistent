@@ -1,0 +1,200 @@
+/**
+ * Ports: the only surface the core needs from the outside world.
+ *
+ * The production implementations live in `src/adapters/opencode`; deterministic fakes live in
+ * `src/testing`. Nothing in `src/core`, `src/persistence`, `src/verification`, `src/scheduling`,
+ * `src/context`, `src/budgets` or `src/progress` imports OpenCode.
+ */
+
+export type Json = null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json }
+
+export interface TimerHandle {
+  cancel(): void
+}
+
+export interface Clock {
+  now(): number
+  setTimeout(fn: () => void, ms: number): TimerHandle
+  clearTimeout(handle: TimerHandle): void
+  sleep(ms: number): Promise<void>
+}
+
+export interface StorageEntry {
+  readonly key: string
+  readonly value: Json
+}
+
+export interface StoragePort {
+  get(key: string): Promise<Json | undefined>
+  set(key: string, value: Json): Promise<void>
+  remove(key: string): Promise<void>
+  scan(options: { prefix: string; after?: string; limit?: number }): Promise<{ entries: readonly StorageEntry[]; next?: string }>
+}
+
+export interface CommandResult {
+  readonly exitCode: number
+  readonly stdout: string
+  readonly stderr: string
+  readonly timedOut: boolean
+  readonly durationMs: number
+}
+
+export interface CommandRunner {
+  run(input: { command: string; cwd: string; timeoutMs: number; env?: Record<string, string> }): Promise<CommandResult>
+}
+
+export interface FileWatchHandle {
+  close(): void
+}
+
+export interface FileSystemPort {
+  exists(path: string): Promise<boolean>
+  readFile(path: string, maxBytes: number): Promise<string | undefined>
+  /** Watch a path (file or directory). Returns a handle; implementations may debounce internally. */
+  watch(path: string, options: { recursive: boolean }, onChange: (path: string) => void): FileWatchHandle
+}
+
+export interface SessionInfo {
+  readonly id: string
+  readonly parentID?: string
+  readonly directory?: string
+  readonly title?: string
+  readonly archived?: boolean
+}
+
+export interface UsageDeltaEvent {
+  readonly input?: number
+  readonly output?: number
+  readonly reasoning?: number
+  readonly cacheRead?: number
+  readonly cacheWrite?: number
+  readonly costUsd?: number
+  readonly source: "step" | "title" | "compaction" | "generate"
+  readonly messageID?: string
+}
+
+export type HostEvent =
+  | { readonly type: "execution.started"; readonly sessionID: string }
+  | { readonly type: "execution.succeeded"; readonly sessionID: string }
+  | { readonly type: "execution.failed"; readonly sessionID: string; readonly error: string }
+  | { readonly type: "execution.interrupted"; readonly sessionID: string; readonly reason: string }
+  | { readonly type: "step.ended"; readonly sessionID: string; readonly usage: UsageDeltaEvent; readonly files: readonly string[] }
+  | { readonly type: "usage"; readonly sessionID: string; readonly usage: UsageDeltaEvent }
+  | {
+      readonly type: "tool"
+      readonly sessionID: string
+      readonly tool: string
+      readonly ok: boolean
+      readonly signature: string
+      readonly title?: string
+      readonly error?: string
+    }
+  | { readonly type: "permission.asked"; readonly sessionID: string; readonly requestID: string; readonly action: string; readonly resources: readonly string[] }
+  | { readonly type: "permission.replied"; readonly sessionID: string; readonly requestID: string; readonly reply: string }
+  | { readonly type: "session.deleted"; readonly sessionID: string }
+  | { readonly type: "session.created"; readonly sessionID: string; readonly parentID?: string }
+  | { readonly type: "compaction.ended"; readonly sessionID: string }
+  | { readonly type: "inbox.enqueued"; readonly sessionID: string; readonly inboxID: string; readonly kind: string; readonly metadata?: Record<string, unknown> }
+  | { readonly type: "inbox.delivered"; readonly sessionID: string; readonly inboxID: string }
+  | { readonly type: "mcp.event"; readonly server: string; readonly event: string; readonly data: unknown }
+  | { readonly type: "native.goal"; readonly sessionID: string; readonly status: string | null }
+
+export interface BackgroundWork {
+  readonly kind: "shell" | "subagent" | "codemode" | "image" | "video"
+  readonly sessionID: string
+  readonly id: string
+  readonly description?: string
+}
+
+export interface GenerateResult {
+  readonly text: string
+  readonly tokens?: { readonly input: number; readonly output: number; readonly reasoning: number; readonly cacheRead: number; readonly cacheWrite: number }
+  readonly costUsd?: number
+}
+
+export interface NativeGoalState {
+  readonly id: string
+  readonly status: "active" | "paused" | "complete"
+  readonly objective: string
+}
+
+export interface WorkspaceState {
+  readonly changedFiles: readonly string[]
+  readonly fingerprint: string
+  readonly vcs: "git" | "none" | "unknown"
+}
+
+export interface AdmitInput {
+  readonly sessionID: string
+  readonly text: string
+  readonly description?: string
+  readonly metadata: Record<string, unknown>
+  /** Deterministic id so a retry after a crash cannot admit twice. */
+  readonly id?: string
+  readonly delivery?: "steer" | "queue"
+}
+
+export interface HostCapabilities {
+  readonly instructionsEntry: boolean
+  readonly automation: boolean
+  readonly nativeGoal: boolean
+  readonly version: string
+}
+
+/**
+ * Everything the controller needs from OpenCode. Implementations must never widen permissions:
+ * `assertPermission` asks the host's own permission system, and nothing here can approve a request.
+ */
+export interface HostPort {
+  readonly capabilities: HostCapabilities
+  /** Identity of this server process; a lease owned by another owner must not be stolen. */
+  readonly owner: string
+  readonly directory: string
+  readonly projectID: string
+  readonly workspaceCanonical: string
+
+  sessionInfo(sessionID: string): Promise<SessionInfo | undefined>
+  /** Number of inbox items that have not been delivered yet. */
+  pendingInput(sessionID: string): Promise<number>
+  pendingPermissions(sessionID: string): Promise<readonly { requestID: string; action: string; resources: readonly string[] }[]>
+  pendingForms(sessionID: string): Promise<number>
+  /** Ordered messages, used for evidence and authoritative usage reconciliation. */
+  sessionMessages(
+    sessionID: string,
+  ): Promise<
+    readonly {
+      id: string
+      type: string
+      tokens?: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number }
+      costUsd?: number
+    }[]
+  >
+  /** Observable text of the most recent assistant message (never private reasoning). */
+  lastAssistantText(sessionID: string): Promise<string | undefined>
+
+  admit(input: AdmitInput): Promise<{ inboxID?: string }>
+  interrupt(sessionID: string, resume: boolean): Promise<void>
+  compact(sessionID: string): Promise<void>
+  putInstructionEntry(sessionID: string, key: string, value: string): Promise<void>
+  removeInstructionEntry(sessionID: string, key: string): Promise<void>
+
+  generateInSession(sessionID: string, prompt: string): Promise<GenerateResult>
+  generateStateless(input: {
+    model: { providerID: string; modelID: string }
+    system?: string
+    prompt: string
+  }): Promise<GenerateResult>
+
+  /** Ask the host's permission system. Rejects when denied. Never auto-approves. */
+  assertPermission(input: {
+    sessionID: string
+    action: string
+    resources: readonly string[]
+    metadata?: Record<string, unknown>
+  }): Promise<void>
+
+  workspace(): Promise<WorkspaceState>
+  nativeGoal(sessionID: string): Promise<NativeGoalState | undefined>
+  /** Pause a native `/goal` through the documented command surface. */
+  pauseNativeGoal(sessionID: string): Promise<boolean>
+}

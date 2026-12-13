@@ -1,0 +1,79 @@
+{
+  "name": "opencode-persistent",
+  "version": "0.1.0",
+  "description": "Persistent Mode for OpenCode: durable, verified, event-driven autonomous execution that works with any model.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "agent",
+    "autonomous",
+    "persistent",
+    "goal",
+    "durable"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/braydos-h/open-persistent.git"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./dist/server.js"
+    },
+    "./rpc": {
+      "types": "./src/plugin/rpc.ts",
+      "import": "./dist/rpc.js"
+    },
+    "./tui": {
+      "types": "./src/tui.tsx",
+      "import": "./dist/tui.js"
+    },
+    "./core": "./src/core/index.ts",
+    "./testing": "./src/testing/index.ts"
+  },
+  "files": [
+    "dist",
+    "src",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run tests/unit tests/recovery",
+    "test:unit": "vitest run tests/unit",
+    "test:recovery": "vitest run tests/recovery",
+    "test:integration": "npm run build && vitest run tests/integration",
+    "test:e2e": "npm run build && node tests/integration/harness.mjs",
+    "bench": "npm run build && node benchmarks/run.mjs",
+    "check": "npm run typecheck && npm run test && npm run build"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@opencode/client": "2.5.1",
+    "@opencode/plugin": "2.5.1",
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.24.0",
+    "solid-js": "^1.9.3",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "^2.4.5"
+  },
+  "peerDependenciesMeta": {
+    "@opencode/plugin": {
+      "optional": true
+    }
+  },
+  "homepage": "https://github.com/braydos-h/open-persistent#readme",
+  "bugs": {
+    "url": "https://github.com/braydos-h/open-persistent/issues"
+  }
+}
