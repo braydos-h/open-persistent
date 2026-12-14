@@ -10,6 +10,7 @@ import type {
   WorkspaceState,
 } from "../../core/ports.js"
 import { hash } from "../../progress/stagnation.js"
+import { errorMessage } from "../../core/errors.js"
 
 type PluginContext = Parameters<Plugin.Plugin["setup"]>[0]
 
@@ -408,7 +409,7 @@ export class OpenCodePluginAdapter implements HostPort {
       await inbox.cancel({ sessionID, inboxID })
       this.noteInbox(sessionID, inboxID, "settled")
     } catch (error) {
-      this.log("could not cancel a queued admission", { sessionID, inboxID, error: String(error) })
+      this.log("could not cancel a queued admission", { sessionID, inboxID, error: errorMessage(error) })
       throw error
     }
   }
@@ -428,7 +429,7 @@ export class OpenCodePluginAdapter implements HostPort {
     } catch (error) {
       // Older hosts do not expose instruction entries; the context hook keeps the objective alive.
       this.instructionsEntrySupported = false
-      this.log("instruction entries are unavailable; falling back to the context hook", { error: String(error) })
+      this.log("instruction entries are unavailable; falling back to the context hook", { error: errorMessage(error) })
     }
   }
 
@@ -479,7 +480,7 @@ export class OpenCodePluginAdapter implements HostPort {
       } catch (error) {
         // Some VCS providers expose status but not diff output. Fall back to metadata, and let the
         // controller treat every cached verdict as stale.
-        this.log("workspace diff is unavailable; falling back to a metadata fingerprint", { error: String(error) })
+        this.log("workspace diff is unavailable; falling back to a metadata fingerprint", { error: errorMessage(error) })
         diffs = undefined
       }
       const { fingerprint, contentAware } = workspaceFingerprint(files, diffs)
@@ -499,7 +500,7 @@ export class OpenCodePluginAdapter implements HostPort {
       return { id: asString(goal["id"]) ?? "unknown", status, objective: asString(goal["objective"]) ?? "" }
     } catch (error) {
       // The native goal plugin is not loaded on this host.
-      this.log("native goal state is unavailable", { error: String(error) })
+      this.log("native goal state is unavailable", { error: errorMessage(error) })
       return undefined
     }
   }
@@ -509,7 +510,7 @@ export class OpenCodePluginAdapter implements HostPort {
       await this.ctx.session.command({ sessionID: sessionID as never, name: "goal", text: "pause" })
       return true
     } catch (error) {
-      this.log("could not pause the native goal", { error: String(error) })
+      this.log("could not pause the native goal", { error: errorMessage(error) })
       return false
     }
   }

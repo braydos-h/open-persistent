@@ -23,7 +23,7 @@
 import { execFileSync } from "node:child_process"
 import { existsSync, rmSync } from "node:fs"
 import path from "node:path"
-import { freePort, makeProject, newSession, persistentCommand, runState, startServer, waitFor, waitIdle } from "../tests/integration/lib.mjs"
+import { freePort, killServer, makeProject, newSession, persistentCommand, removeProject, runState, startServer, waitFor, waitIdle } from "../tests/integration/lib.mjs"
 
 const OPENCODE_BIN = process.env.OPENCODE_BIN ?? "opencode"
 const MODEL = process.env.REAL_MODEL
@@ -186,8 +186,8 @@ try {
     return { userPrompts: prompts, completionClaimed: verified(project), boundedTurns: RALPH_TURNS }
   })
 } finally {
-  server.child.kill("SIGKILL")
-  rmSync(project, { recursive: true, force: true })
+  killServer(server.child)
+  removeProject(project)
 }
 
 console.log(JSON.stringify({ openCodeBin: OPENCODE_BIN, model: MODEL, repeats: REPEATS, results }, null, 2))

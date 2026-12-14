@@ -21,6 +21,7 @@ import { planRecovery } from "../persistence/recovery.js"
 import { RestScheduler, type WakeEvent } from "../scheduling/scheduler.js"
 import { interpret } from "../scheduling/events.js"
 import { KeyedMutex, PROCESS_MUTEX, sessionKey, stateKey } from "./lock.js"
+import { errorMessage } from "./errors.js"
 
 export interface ControllerOptions {
   readonly host: HostPort
@@ -91,7 +92,7 @@ export class PersistentController {
         })
       },
       onWake: (event) => this.onWake(event),
-      onError: (error, context) => this.log("scheduler error", { ...context, error: String(error) }),
+      onError: (error, context) => this.log("scheduler error", { ...context, error: errorMessage(error) }),
     })
     this.engine = new ContinuationEngine({
       host: options.host,
@@ -236,7 +237,7 @@ export class PersistentController {
           leaseMs: this.leaseMs,
         })
       } catch (error) {
-        return { ok: false, message: error instanceof Error ? error.message : String(error) }
+        return { ok: false, message: errorMessage(error) }
       }
 
       const startsResting = (options.restUntil?.length ?? 0) > 0
@@ -254,7 +255,7 @@ export class PersistentController {
       try {
         await host.putInstructionEntry(sessionID, INSTRUCTION_KEY, renderGoalContext(started))
       } catch (error) {
-        this.log("could not set the instruction entry", { runID: started.runID, error: String(error) })
+        this.log("could not set the instruction entry", { runID: started.runID, error: errorMessage(error) })
       }
 
       if (startsResting) {
@@ -312,7 +313,7 @@ export class PersistentController {
     try {
       await this.options.host.interrupt(sessionID, false)
     } catch (error) {
-      this.log("interrupt after pause failed", { runID: result.contract.runID, error: String(error) })
+      this.log("interrupt after pause failed", { runID: result.contract.runID, error: errorMessage(error) })
     }
     return { ok: true, message: `Paused: ${truncate(result.contract.objective.current, 120)}`, contract: result.contract }
   }
@@ -375,7 +376,7 @@ export class PersistentController {
     try {
       await this.options.host.interrupt(sessionID, false)
     } catch (error) {
-      this.log("interrupt after cancel failed", { runID: result.contract.runID, error: String(error) })
+      this.log("interrupt after cancel failed", { runID: result.contract.runID, error: errorMessage(error) })
     }
     return { ok: true, message: "Cancelled. No further continuation will be admitted.", contract: result.contract }
   }
@@ -572,7 +573,7 @@ export class PersistentController {
         try {
           await this.options.host.putInstructionEntry(contract.sessionID, INSTRUCTION_KEY, renderGoalContext(contract))
         } catch (error) {
-          this.log("could not refresh the instruction entry after compaction", { runID, error: String(error) })
+          this.log("could not refresh the instruction entry after compaction", { runID, error: errorMessage(error) })
         }
         return
       }
@@ -694,7 +695,7 @@ export class PersistentController {
       this.log("could not retract the queued admission", {
         runID: current.runID,
         inboxID: admission.inboxID,
-        error: String(error),
+        error: errorMessage(error),
       })
     }
   }

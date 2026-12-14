@@ -15,7 +15,7 @@
 import { existsSync, rmSync } from "node:fs"
 import path from "node:path"
 import { startMockProvider } from "../tests/fixtures/mock-provider.mjs"
-import { freePort, makeProject, newSession, persistentCommand, runState, startServer, waitFor, waitIdle } from "../tests/integration/lib.mjs"
+import { fileCheckCommand, freePort, killServer, makeProject, newSession, persistentCommand, removeProject, runState, startServer, waitFor, waitIdle } from "../tests/integration/lib.mjs"
 
 const OPENCODE_BIN = process.env.OPENCODE_BIN ?? "opencode"
 const results = []
@@ -87,7 +87,7 @@ try {
     rmSync(path.join(project, "BENCH.txt"), { force: true })
     const session = await newSession(client)
     const before = provider.count
-    await persistentCommand(client, session.id, 'Create BENCH.txt with the word done. --check "test -f BENCH.txt" --max-iterations 10')
+    await persistentCommand(client, session.id, `Create BENCH.txt with the word done. --check "${fileCheckCommand("BENCH.txt")}" --max-iterations 10`)
     const run = await waitFor(async () => {
       const state = await runState(client, session.id)
       return state && state.state !== "RUNNING" ? state : undefined
@@ -127,9 +127,9 @@ try {
     }
   })
 } finally {
-  server.child.kill("SIGKILL")
+  killServer(server.child)
   await provider.close()
-  rmSync(project, { recursive: true, force: true })
+  removeProject(project)
 }
 
 console.log(JSON.stringify({ openCodeBin: OPENCODE_BIN, provider: "deterministic-mock", results }, null, 2))

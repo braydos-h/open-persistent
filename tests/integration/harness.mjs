@@ -11,10 +11,13 @@ import { existsSync, rmSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { startMockProvider } from "../fixtures/mock-provider.mjs"
 import {
+  fileCheckCommand,
   freePort,
+  killServer,
   makeProject,
   newSession,
   persistentCommand as command,
+  removeProject,
   runState,
   startServer,
   waitFor,
@@ -34,7 +37,7 @@ try {
   // --- Scenario A: autonomous completion -------------------------------------------------
   {
     const session = await newSession(client)
-    await command(client, session.id, 'Create COMPLETED.txt --check "test -f COMPLETED.txt" --max-iterations 8')
+    await command(client, session.id, `Create COMPLETED.txt --check "${fileCheckCommand("COMPLETED.txt")}" --max-iterations 8`)
     const run = await waitFor(async () => {
       const state = await runState(client, session.id)
       return state && ["COMPLETED", "FAILED", "BUDGET_EXHAUSTED", "CANCELLED", "BLOCKED"].includes(state.state) ? state : undefined
@@ -75,7 +78,7 @@ try {
   // --- Scenario C: pause, resume, cancel --------------------------------------------------
   {
     const session = await newSession(client)
-    await command(client, session.id, 'Create CANCELLED.txt --check "test -f CANCELLED.txt" --max-iterations 50')
+    await command(client, session.id, `Create CANCELLED.txt --check "${fileCheckCommand("CANCELLED.txt")}" --max-iterations 50`)
     await waitFor(async () => (await runState(client, session.id))?.state === "RUNNING", 15_000)
     await command(client, session.id, "pause")
     const paused = await waitFor(async () => {
@@ -106,7 +109,7 @@ try {
   // --- Scenario D: native goal conflict ---------------------------------------------------
   {
     const session = await newSession(client)
-    await command(client, session.id, 'Create CONFLICT.txt --check "test -f CONFLICT.txt"')
+    await command(client, session.id, `Create CONFLICT.txt --check "${fileCheckCommand("CONFLICT.txt")}"`)
     await waitFor(async () => (await runState(client, session.id))?.state === "RUNNING", 15_000)
     await client.session.command({ sessionID: session.id, name: "goal", text: "native goal objective" })
     const paused = await waitFor(async () => {
@@ -139,7 +142,7 @@ try {
     await command(
       client,
       session.id,
-      'Create the three step markers MOCK_MULTI --check "test -f STEP3.txt" --max-iterations 8',
+      `Create the three step markers MOCK_MULTI --check "${fileCheckCommand("STEP3.txt")}" --max-iterations 8`,
     )
     const run = await waitFor(async () => {
       const state = await runState(client, session.id)
@@ -161,7 +164,7 @@ try {
     await command(
       client,
       session.id,
-      'Create the three step markers MOCK_MULTI MOCK_SLOW --check "test -f STEP3.txt" --max-iterations 8',
+      `Create the three step markers MOCK_MULTI MOCK_SLOW --check "${fileCheckCommand("STEP3.txt")}" --max-iterations 8`,
     )
     await waitFor(async () => {
       const state = await runState(client, session.id)
@@ -188,7 +191,7 @@ try {
     await command(
       client,
       session.id,
-      'This check must fail MOCK_FAIL_VERIFY --check "test -f NEVER.txt" --max-iterations 8',
+      `This check must fail MOCK_FAIL_VERIFY --check "${fileCheckCommand("NEVER.txt")}" --max-iterations 8`,
     )
     const run = await waitFor(async () => {
       const state = await runState(client, session.id)
@@ -205,7 +208,7 @@ try {
   // --- Scenario I: provider failure handling ---------------------------------------------
   {
     const session = await newSession(client)
-    await command(client, session.id, 'Fail the provider MOCK_PROVIDER_FAIL --check "test -f NEVER.txt" --max-iterations 4')
+    await command(client, session.id, `Fail the provider MOCK_PROVIDER_FAIL --check "${fileCheckCommand("NEVER.txt")}" --max-iterations 4`)
     const run = await waitFor(async () => {
       const state = await runState(client, session.id)
       return state && ["FAILED", "PAUSED", "BUDGET_EXHAUSTED", "COMPLETED", "CANCELLED"].includes(state.state) ? state : undefined
@@ -232,7 +235,7 @@ try {
       await command(
         denied.client,
         session.id,
-        'Create a file but never run the shell check --check "test -f ALLOWED.txt" --max-iterations 6',
+        `Create a file but never run the shell check --check "${fileCheckCommand("ALLOWED.txt")}" --max-iterations 6`,
       )
       const run = await waitFor(async () => {
         const state = await runState(denied.client, session.id)
@@ -245,8 +248,8 @@ try {
         reviewerCalls: run.usage.reviewerCalls,
       }
     } finally {
-      denied.child.kill("SIGKILL")
-      rmSync(deniedProject, { recursive: true, force: true })
+      killServer(denied.child)
+      removeProject(deniedProject)
     }
   }
 
@@ -258,12 +261,12 @@ try {
     await command(
       client,
       session.id,
-      'Create the three step markers MOCK_MULTI --check "test -f STEP3.txt" --auto-resume --max-iterations 8',
+      `Create the three step markers MOCK_MULTI --check "${fileCheckCommand("STEP3.txt")}" --auto-resume --max-iterations 8`,
     )
     await waitFor(async () => (await runState(client, session.id))?.state === "RUNNING", 20_000)
     await waitFor(async () => provider.count > beforeStart, 20_000)
     const beforeKill = provider.count
-    server.child.kill("SIGKILL")
+    killServer(server.child)
     // The lease is configured at 3s for the harness; wait for it to expire before restarting.
     await new Promise((resolve) => setTimeout(resolve, 4_000))
     const restartedPort = await freePort()
@@ -302,8 +305,8 @@ try {
         pluginParts: (await plain.client.plugin.list({})).data?.length ?? 0,
       }
     } finally {
-      plain.child.kill("SIGKILL")
-      rmSync(plainProject, { recursive: true, force: true })
+      killServer(plain.child)
+      removeProject(plainProject)
     }
   }
 
@@ -312,9 +315,9 @@ try {
   results.error = error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error)
   if (server) results.serverLog = server.log().slice(-6_000)
 } finally {
-  if (server) server.child.kill("SIGKILL")
+  if (server) killServer(server.child)
   await provider.close()
-  if (project) rmSync(project, { recursive: true, force: true })
+  if (project) removeProject(project)
 }
 
 console.log(JSON.stringify(results, null, 2))

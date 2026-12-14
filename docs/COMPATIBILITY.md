@@ -15,7 +15,7 @@ is "expected to work" at best, and is called out as such.
 | 2.3.x and older | **Refused** | `experimental.idle` and instruction entries are not guaranteed; the plugin loads, logs why, and does nothing |
 | 1.x (V1 plugin API) | **Not supported** | V1 plugins use `@opencode-ai/plugin` and a different module shape; this package targets the V2 API only |
 | Desktop GUI (`./gui-experimental`) | **Not implemented** | The GUI plugin API is explicitly experimental and has changed recently (`#70590`). The server part is GUI-agnostic, so a future GUI part can call the same RPC |
-| TUI | **Implemented** (`./tui`) | Slash command, live status line above the composer, Alt+P/S/C, server-published updates. Requires a TUI that loads V2 plugin TUI parts |
+| TUI | **Implemented** (`./tui`) | Slash command, live status line above the composer, Alt+P/S/C, server-published updates. Retries `rpc.unavailable` until the server part finishes registering, and `/persistent <objective>` from the home screen creates and opens a session. Requires a TUI that loads V2 plugin TUI parts |
 | Remote server | Expected to work | TUI talks RPC over the connected client; the server part is location-scoped. Not integration-tested remotely |
 
 ## Host capabilities used

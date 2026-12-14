@@ -1,6 +1,8 @@
 import type { CheckResult, CheckSpec } from "../core/types.js"
 import type { Clock, CommandRunner, FileSystemPort, HostPort } from "../core/ports.js"
 import { boundText, redact } from "../core/goal-contract.js"
+import { errorMessage } from "../core/errors.js"
+import { resolveWithin as resolveWithinPath } from "../core/paths.js"
 
 export interface CheckDeps {
   readonly host: HostPort
@@ -28,22 +30,7 @@ const MAX_OUTPUT = 4_000
 
 /** Resolve `target` inside the run directory, rejecting traversal outside it. */
 export function resolveWithin(directory: string, target: string): string | undefined {
-  if (target.trim() === "") return undefined
-  const base = directory.endsWith("/") ? directory.slice(0, -1) : directory
-  const normalised = target.startsWith("/") ? target : `${base}/${target}`
-  const parts: string[] = []
-  for (const segment of normalised.split("/")) {
-    if (segment === "" || segment === ".") continue
-    if (segment === "..") {
-      if (parts.length === 0) return undefined
-      parts.pop()
-      continue
-    }
-    parts.push(segment)
-  }
-  const resolved = `/${parts.join("/")}`
-  if (resolved !== base && !resolved.startsWith(`${base}/`)) return undefined
-  return resolved
+  return resolveWithinPath(directory, target)
 }
 
 
@@ -79,7 +66,7 @@ async function runCommandCheck(spec: CheckSpec, deps: CheckDeps, options: RunChe
       kind: spec.kind,
       status: "denied",
       required: spec.required,
-      summary: `permission denied: ${error instanceof Error ? error.message : String(error)}`,
+      summary: `permission denied: ${errorMessage(error)}`,
       durationMs: deps.clock.now() - started,
       at: deps.clock.now(),
     }
@@ -95,7 +82,7 @@ async function runCommandCheck(spec: CheckSpec, deps: CheckDeps, options: RunChe
       kind: spec.kind,
       status: "error",
       required: spec.required,
-      summary: `command could not run: ${error instanceof Error ? error.message : String(error)}`,
+      summary: `command could not run: ${errorMessage(error)}`,
       durationMs: deps.clock.now() - started,
       at: deps.clock.now(),
     }

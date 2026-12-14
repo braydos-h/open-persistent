@@ -2,6 +2,7 @@ import type { CheckResult, GoalContract, ReviewerVerdict, VerdictDecision } from
 import { VERDICT_DECISIONS } from "../core/types.js"
 import type { HostPort } from "../core/ports.js"
 import { boundText, redact, truncate } from "../core/goal-contract.js"
+import { errorMessage } from "../core/errors.js"
 import { reviewerPrompt, reviewerSystemPrompt } from "../context/prompts.js"
 import type { RoundEvidence } from "../progress/stagnation.js"
 
@@ -157,7 +158,7 @@ export async function requestVerdict(host: HostPort, request: ReviewerRequest): 
       if (result.costUsd === undefined) costKnown = false
       else costUsd += result.costUsd
     } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error)
+      lastError = errorMessage(error)
       tokensKnown = false
       costKnown = false
       continue

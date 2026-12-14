@@ -3,6 +3,7 @@ import type { BackgroundWork } from "../core/ports.js"
 import { PersistentController } from "../core/controller.js"
 import { RunStore } from "../persistence/store.js"
 import { systemClock } from "../core/clock.js"
+import { errorMessage } from "../core/errors.js"
 import { renderGoalContext } from "../context/checkpoint.js"
 import { escape, goalInSystem, goalReminder, objectiveBlock, objectiveVisible } from "../context/prompts.js"
 import { INSTRUCTION_KEY } from "../core/continuation.js"
@@ -56,7 +57,7 @@ function backgroundWork(background: unknown): BackgroundWork[] {
 }
 
 function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return errorMessage(error)
 }
 
 /**

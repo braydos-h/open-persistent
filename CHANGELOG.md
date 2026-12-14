@@ -3,6 +3,23 @@
 All notable changes to this project. The format follows Keep a Changelog and the project uses
 semantic versioning. `0.x` releases may change internal APIs.
 
+## [Unreleased]
+
+### Fixed
+
+- **TUI no longer shows `[object Object]`.** The OpenCode RPC client throws plain
+  `{ type, message }` objects, and `String(error)` rendered them as `[object Object]`. All
+  user-facing error paths now extract the message (`src/core/errors.ts`). The TUI also retries
+  `rpc.unavailable` while the server part is still registering (right after a session starts),
+  refreshes its status line when a session is first rendered or selected, and running
+  `/persistent <objective>` from the home screen creates and opens a session instead of
+  dead-ending on "open a session first".
+- **Windows path handling.** Rest file conditions, file checks and auto-discovered checks all
+  rejected every path under a backslash directory (`C:\...`) because containment splits only on
+  `/`. Path containment is now separator-agnostic (`src/core/paths.ts`), and the integration
+  harness/benchmarks run on Windows (real `.exe` resolution instead of the `.cmd` shim,
+  process-tree cleanup, platform-appropriate file-existence checks).
+
 ## [0.2.0] — 2026-12-13
 
 Production-readiness and correctness release. No architecture rewrite; the OpenCode plugin entry

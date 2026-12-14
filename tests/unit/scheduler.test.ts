@@ -63,6 +63,20 @@ describe("rest scheduler", () => {
     expect(h.wakes).toHaveLength(1)
   })
 
+  it("arms file conditions under a Windows-style run directory", async () => {
+    const h = harness({ directory: "C:\\workspace" })
+    h.scheduler.arm("run", [
+      { id: "f", kind: "file", path: "WAKE.txt", recursive: false, debounceMs: 200, reason: "changed" },
+    ])
+    // Regression: backslash directories used to be rejected as escaping the run directory.
+    expect(h.scheduler.armedCount("run")).toBe(1)
+    h.fs.emit("C:/workspace/WAKE.txt")
+    h.clock.advance(200)
+    await Promise.resolve()
+    expect(h.wakes).toHaveLength(1)
+    expect(h.wakes[0]?.kind).toBe("file")
+  })
+
   it("drops duplicate wake keys inside the dedup window", async () => {
     const h = harness()
     const condition: WaitCondition = { id: "u", kind: "user", reason: "message" }

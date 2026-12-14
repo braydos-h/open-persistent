@@ -8,6 +8,7 @@ import type {
   WaitCondition,
 } from "./types.js"
 import { ADMISSIBLE_STATES, TERMINAL_STATES } from "./types.js"
+import { errorMessage } from "./errors.js"
 import {
   EMPTY_USAGE,
   bumpControl,
@@ -994,7 +995,7 @@ export class ContinuationEngine {
     try {
       await this.deps.host.putInstructionEntry(contract.sessionID, INSTRUCTION_KEY, renderGoalContext(contract))
     } catch (error) {
-      this.deps.log("could not update the instruction entry", { runID: contract.runID, error: String(error) })
+      this.deps.log("could not update the instruction entry", { runID: contract.runID, error: errorMessage(error) })
     }
   }
 
@@ -1090,7 +1091,7 @@ export class ContinuationEngine {
         })
         return { action: "none", reason: "the admission fence was invalidated", contract: latest ?? expected, modelCalls: 0 }
       }
-      const reason = `could not admit the continuation: ${error instanceof Error ? error.message : String(error)}`
+      const reason = `could not admit the continuation: ${errorMessage(error)}`
       await store.putOperation({
         opID: request.opID,
         runID: expected.runID,
@@ -1127,7 +1128,7 @@ export class ContinuationEngine {
         try {
           await this.deps.host.cancelAdmission(expected.sessionID, inboxID)
         } catch (error) {
-          this.deps.log("could not retract a fenced admission", { runID: expected.runID, inboxID, error: String(error) })
+          this.deps.log("could not retract a fenced admission", { runID: expected.runID, inboxID, error: errorMessage(error) })
           try {
             await this.deps.host.interrupt(expected.sessionID, false)
           } catch {

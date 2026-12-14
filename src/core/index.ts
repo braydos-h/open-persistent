@@ -3,6 +3,8 @@
  * Useful for embedding the controller in another harness or for tests.
  */
 export * from "./types.js"
+export * from "./errors.js"
+export { isPathWithinDirectory } from "./paths.js"
 export * from "./ports.js"
 export * from "./state-machine.js"
 export * from "./goal-contract.js"

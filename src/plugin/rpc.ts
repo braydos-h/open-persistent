@@ -160,13 +160,19 @@ export function renderStatus(contract: GoalContract, now: number): string {
 }
 
 export function renderCompact(contract: GoalContract): string {
-  const criteria = contract.criteria.filter((criterion) => criterion.required)
+  // Defensive about partial shapes: the TUI may hold a summary (for example a
+  // server-published change before a full refresh), and rendering must never throw.
+  const criteria = (contract.criteria ?? []).filter((criterion) => criterion.required)
   const met = criteria.filter((criterion) => criterion.status === "met").length
-  const budget =
-    contract.budgets.maxTotalTokens > 0
-      ? `${Math.round((contract.usage.totalTokens / contract.budgets.maxTotalTokens) * 100)}%`
-      : "—"
-  const parts = [`∞ ${stateLabel(contract.state)}`, `iter ${contract.iteration}`, `tok ${formatNumber(contract.usage.totalTokens)}`, `budget ${budget}`]
+  const maxTotalTokens = contract.budgets?.maxTotalTokens ?? 0
+  const totalTokens = contract.usage?.totalTokens ?? 0
+  const budget = maxTotalTokens > 0 ? `${Math.round((totalTokens / maxTotalTokens) * 100)}%` : "—"
+  const parts = [
+    `∞ ${stateLabel(contract.state ?? "UNKNOWN")}`,
+    `iter ${contract.iteration ?? 0}`,
+    `tok ${formatNumber(totalTokens)}`,
+    `budget ${budget}`,
+  ]
   if (criteria.length > 0) parts.push(`${met}/${criteria.length} criteria`)
   return parts.join(" · ")
 }

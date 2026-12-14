@@ -45,6 +45,12 @@ describe("status rendering", () => {
     expect(stateLabel("BUDGET_EXHAUSTED")).toBe("Budget exhausted")
   })
 
+  it("renders a compact line from a partial summary without throwing", () => {
+    const partial = { state: "RUNNING" } as unknown as Parameters<typeof renderCompact>[0]
+    expect(renderCompact(partial)).toContain("Executing")
+    expect(renderCompact(partial)).toContain("iter 0")
+  })
+
   it("renders a compact line and checkpoint history", () => {
     const running = transition(contract, "RUNNING", "started", 2_000)
     const compact = renderCompact(running)

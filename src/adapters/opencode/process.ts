@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process"
 import { existsSync, readFileSync, watch, type FSWatcher } from "node:fs"
+import { basename, dirname } from "node:path"
 import type { CommandResult, CommandRunner, FileSystemPort, FileWatchHandle } from "../../core/ports.js"
 
 /**
@@ -69,7 +70,7 @@ export class NodeFileSystem implements FileSystemPort {
   watch(path: string, options: { recursive: boolean }, onChange: (path: string) => void): FileWatchHandle {
     let watcher: FSWatcher | undefined
     let directoryWatcher: FSWatcher | undefined
-    const name = path.split("/").pop() ?? path
+    const name = basename(path)
     try {
       watcher = watch(path, { recursive: options.recursive, persistent: false }, (_event, filename) => {
         onChange(filename ? String(filename) : path)
@@ -81,10 +82,10 @@ export class NodeFileSystem implements FileSystemPort {
       // The target does not exist yet (a CI status file, for example). Watch its directory and
       // filter for the target so creating the file still wakes the run.
       watcher = undefined
-      const parent = path.slice(0, Math.max(0, path.lastIndexOf("/"))) || "/"
+      const parent = dirname(path)
       try {
         directoryWatcher = watch(parent, { persistent: false }, (_event, filename) => {
-          if (!filename || String(filename).split("/").pop() === name) onChange(String(filename ?? path))
+          if (!filename || basename(String(filename)) === name) onChange(String(filename ?? path))
         })
       } catch {
         directoryWatcher = undefined

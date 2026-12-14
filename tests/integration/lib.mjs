@@ -2,13 +2,45 @@
  * Shared helpers for the integration harness and the benchmark.
  * Everything here talks to a real OpenCode server over its HTTP API.
  */
-import { spawn } from "node:child_process"
-import { cpSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { execFileSync, spawn } from "node:child_process"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { createServer as createNetServer } from "node:net"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { OpenCode } from "@opencode/client"
 import { PersistentRpc } from "../../dist/rpc.js"
+
+/** Kill a server child and (on Windows, where it may be a shell wrapper) its whole process tree. */
+export function killServer(child) {
+  if (!child || child.exitCode !== null) return
+  if (process.platform === "win32" && child.pid) {
+    try {
+      execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" })
+      return
+    } catch {
+      // Fall through to the direct kill below.
+    }
+  }
+  try {
+    child.kill("SIGKILL")
+  } catch {
+    // Already gone.
+  }
+}
+
+/** Best-effort temp project removal: a just-killed server may hold files briefly on Windows. */
+export function removeProject(directory) {
+  try {
+    rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 })
+  } catch {
+    // Leftover temp dirs are harmless; never mask real results with a cleanup failure.
+  }
+}
+
+/** Cross-platform `test -f <name>` for check commands (cmd.exe has no `test` builtin). */
+export function fileCheckCommand(name) {
+  return process.platform === "win32" ? `if exist ${name} (exit 0) else (exit 1)` : `test -f ${name}`
+}
 
 export const PASSWORD = "integration-pass"
 export const ROOT = path.resolve(import.meta.dirname, "..", "..")
@@ -73,11 +105,36 @@ export function makeProject(providerBaseURL, options = {}) {
   return project
 }
 
+/**
+ * On Windows `opencode` on PATH is usually a .cmd/.ps1 shim that Node cannot spawn
+ * directly. Resolve the real binary (node_modules/@opencode/cli/bin/opencode.exe next
+ * to the shim) so the server is a direct child that can be killed cleanly; fall back
+ * to the shim name (spawned through a shell) when no .exe is found.
+ */
+function resolveOpencodeBin() {
+  if (/\.exe$/i.test(OPENCODE_BIN) || process.platform !== "win32") return OPENCODE_BIN
+  const stem = path.basename(OPENCODE_BIN).replace(/\.(cmd|ps1|bat)$/i, "")
+  for (const dir of (process.env.PATH ?? "").split(path.delimiter).filter(Boolean)) {
+    const shimmed =
+      existsSync(path.join(dir, stem)) || existsSync(path.join(dir, `${stem}.cmd`)) || existsSync(path.join(dir, `${stem}.ps1`))
+    const exe = path.join(dir, "node_modules", "@opencode", "cli", "bin", "opencode.exe")
+    if (shimmed && existsSync(exe)) return exe
+  }
+  return OPENCODE_BIN
+}
+
 export async function startServer(project, port, extraEnv = {}) {
-  const child = spawn(OPENCODE_BIN, ["serve", "--port", String(port), "--print-logs"], {
+  const bin = resolveOpencodeBin()
+  const needsShell = process.platform === "win32" && !/\.exe$/i.test(bin)
+  const child = spawn(bin, ["serve", "--port", String(port), "--print-logs"], {
     cwd: project,
     env: { ...process.env, OPENCODE_PASSWORD: PASSWORD, ...extraEnv },
     stdio: ["ignore", "pipe", "pipe"],
+    shell: needsShell,
+  })
+  let spawnError
+  child.on("error", (error) => {
+    spawnError = error
   })
   let log = ""
   child.stdout.on("data", (chunk) => {
@@ -96,11 +153,11 @@ export async function startServer(project, port, extraEnv = {}) {
       await client.server.info()
       return { child, client, log: () => log }
     } catch {
-      if (child.exitCode !== null) break
+      if (child.exitCode !== null || spawnError) break
     }
   }
-  child.kill("SIGKILL")
-  throw new Error(`OpenCode server did not start:\n${log.slice(-4_000)}`)
+  killServer(child)
+  throw new Error(`OpenCode server did not start:${spawnError ? ` ${spawnError.message}` : ""}\n${log.slice(-4_000)}`)
 }
 
 export async function newSession(client, title = "integration") {

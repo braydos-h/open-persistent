@@ -1,6 +1,7 @@
 import type { Clock, CommandRunner, FileSystemPort, FileWatchHandle, TimerHandle } from "../core/ports.js"
 import type { WaitCondition } from "../core/types.js"
 import { backoffMs, dedupKey, nextDueAt, pollsExhausted, validateCondition } from "./conditions.js"
+import { resolveWithin } from "../core/paths.js"
 
 export interface WakeEvent {
   readonly runID: string
@@ -180,8 +181,8 @@ export class RestScheduler {
       }
       case "file": {
         const debounceMs = condition.debounceMs || this.options.defaultDebounceMs
-        const path = this.absolute(condition.path)
-        if (!this.withinDirectory(path)) {
+        const path = resolveWithin(this.options.directory, condition.path)
+        if (!path) {
           this.options.onError?.(new Error(`file condition escapes the run directory: ${condition.path}`), {
             runID,
             conditionID: condition.id,
@@ -328,26 +329,6 @@ export class RestScheduler {
     }
   }
 
-  private absolute(path: string): string {
-    if (path.startsWith("/")) return path
-    const base = this.options.directory.endsWith("/") ? this.options.directory.slice(0, -1) : this.options.directory
-    return `${base}/${path}`
-  }
-
-  private withinDirectory(path: string): boolean {
-    const base = this.options.directory.endsWith("/") ? this.options.directory.slice(0, -1) : this.options.directory
-    const normalised = path.split("/").reduce<string[]>((parts, segment) => {
-      if (segment === "" || segment === ".") return parts
-      if (segment === "..") {
-        parts.pop()
-        return parts
-      }
-      parts.push(segment)
-      return parts
-    }, [])
-    const resolved = `/${normalised.join("/")}`
-    return resolved === base || resolved.startsWith(`${base}/`)
-  }
 }
 
 export function nextWakeAt(conditions: readonly WaitCondition[]): number | undefined {

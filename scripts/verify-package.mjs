@@ -8,7 +8,7 @@
  * tarball, if the bundle needs a dev dependency at runtime, or if test/benchmark files leak in.
  */
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 
@@ -41,8 +41,15 @@ function fail(message) {
   process.exit(1)
 }
 
-execFileSync("npm", ["run", "build"], { cwd: ROOT, stdio: "inherit" })
-const raw = execFileSync("npm", ["pack", "--json", "--ignore-scripts"], {
+/** Run npm without a shell shim lookup, which fails on Windows (`spawnSync npm ENOENT`). */
+function runNpm(args, options) {
+  const cli = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js")
+  if (existsSync(cli)) return execFileSync(process.execPath, [cli, ...args], options)
+  return execFileSync("npm", args, { ...options, shell: process.platform === "win32" })
+}
+
+runNpm(["run", "build"], { cwd: ROOT, stdio: "inherit" })
+const raw = runNpm(["pack", "--json", "--ignore-scripts"], {
   cwd: ROOT,
   encoding: "utf8",
   maxBuffer: 20 * 1024 * 1024,
@@ -68,7 +75,7 @@ const temp = mkdtempSync(path.join(tmpdir(), "opencode-persistent-install-"))
 const tarball = path.join(ROOT, pack.filename)
 try {
   writeFileSync(path.join(temp, "package.json"), JSON.stringify({ name: "consumer", private: true, type: "module" }, null, 2))
-  execFileSync("npm", ["install", "--omit=dev", "--no-audit", "--no-fund", tarball], {
+  runNpm(["install", "--omit=dev", "--no-audit", "--no-fund", tarball], {
     cwd: temp,
     stdio: "inherit",
   })
