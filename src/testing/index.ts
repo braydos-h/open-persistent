@@ -98,6 +98,7 @@ export function createHarness(overrides: Partial<ControllerOptions> = {}): Harne
           changedFiles: options.files,
           fingerprint: `ws-${++workspaceVersion}`,
           vcs: "git",
+          fingerprintKind: "content",
         }
       host.completeTurn(sessionID, {
         ...(options.text ? { text: options.text } : {}),

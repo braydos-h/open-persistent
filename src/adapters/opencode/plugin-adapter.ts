@@ -63,6 +63,55 @@ export interface RawEvent {
   readonly data?: unknown
 }
 
+export interface WorkspaceStatusEntry {
+  readonly file: string
+  readonly status: string
+  readonly additions: number
+  readonly deletions: number
+}
+
+export interface WorkspaceDiffEntry {
+  readonly file: string
+  readonly patch?: string
+  readonly additions: number
+  readonly deletions: number
+  readonly status: string
+}
+
+/**
+ * Content-aware workspace fingerprint.
+ *
+ * Git status alone (path + status + line counts) cannot distinguish `enabled = true` from
+ * `enabled = false`, so a cached reviewer verdict could survive a real change. The patch text is
+ * hashed into the fingerprint; only the hash is retained.
+ *
+ * `contentAware` is false when the host could not provide patches. Callers must then re-verify
+ * instead of reusing a cached verdict.
+ */
+export function workspaceFingerprint(
+  status: readonly WorkspaceStatusEntry[],
+  diffs: readonly WorkspaceDiffEntry[] | undefined,
+): { fingerprint: string; contentAware: boolean } {
+  if (diffs !== undefined) {
+    const statusParts = status
+      .map((entry) => `${entry.file}:${entry.status}:${entry.additions}:${entry.deletions}`)
+      .sort()
+    const diffParts = diffs
+      .map((entry) => `${entry.file}:${entry.status}:${entry.additions}:${entry.deletions}:${hash(entry.patch ?? "")}`)
+      .sort()
+    // A clean tree with no status entries is still content-aware: absence of changes is meaningful.
+    return {
+      fingerprint: hash(`content|${statusParts.join("|")}|${diffParts.join("|")}`),
+      contentAware: true,
+    }
+  }
+  const metadata = status
+    .map((entry) => `${entry.file}:${entry.status}:${entry.additions}:${entry.deletions}`)
+    .sort()
+    .join("|")
+  return { fingerprint: hash(`metadata|${metadata}`), contentAware: false }
+}
+
 export function tokenUsage(raw: unknown): GenerateResult["tokens"] {
   const value = asRecord(raw)
   if (!value) return undefined
@@ -112,12 +161,11 @@ export function mapEvent(raw: RawEvent): HostEvent | undefined {
         files: Array.isArray(data["files"]) ? data["files"].filter((file): file is string => typeof file === "string") : [],
       }
     }
-    case "session.usage.recorded":
-    case "session.usage.updated": {
+    case "session.usage.recorded": {
       if (!sessionID) return undefined
       const tokens = tokenUsage(data["tokens"])
       const costUsd = asNumber(data["cost"])
-      const source = raw.type === "session.usage.recorded" ? (asString(data["source"]) ?? "generate") : "step"
+      const source = asString(data["source"])
       return {
         type: "usage",
         sessionID,
@@ -130,6 +178,11 @@ export function mapEvent(raw: RawEvent): HostEvent | undefined {
         },
       }
     }
+    case "session.usage.updated":
+      // This event carries cumulative session totals, not a delta. Treating it as a delta inflates
+      // every counter on each emission. Usage is reconciled from `session.get` cumulative fields and
+      // the durable per-call events instead.
+      return undefined
     case "permission.asked":
       return sessionID
         ? {
@@ -224,11 +277,25 @@ export class OpenCodePluginAdapter implements HostPort {
   async sessionInfo(sessionID: string): Promise<SessionInfo | undefined> {
     try {
       const session = await this.ctx.session.get({ sessionID: sessionID as never })
+      const tokens = session.tokens
+      const costUsd = typeof session.cost === "number" && Number.isFinite(session.cost) ? session.cost : undefined
       return {
         id: session.id,
         ...(session.parentID ? { parentID: session.parentID } : {}),
         ...(session.title ? { title: session.title } : {}),
         archived: session.time?.archived !== undefined,
+        ...(tokens
+          ? {
+              tokens: {
+                input: tokens.input,
+                output: tokens.output,
+                reasoning: tokens.reasoning,
+                cacheRead: tokens.cache.read,
+                cacheWrite: tokens.cache.write,
+              },
+            }
+          : {}),
+        ...(costUsd === undefined ? {} : { costUsd }),
       }
     } catch {
       return undefined
@@ -236,7 +303,22 @@ export class OpenCodePluginAdapter implements HostPort {
   }
 
   async pendingInput(sessionID: string): Promise<number> {
-    return this.pendingInbox.get(sessionID)?.size ?? 0
+    const tracked = this.pendingInbox.get(sessionID)?.size ?? 0
+    // The inbox is authoritative when the host exposes it. The V2 plugin `SessionDomain` type does
+    // not include it yet, so feature-detect at runtime and fall back to tracked enqueue/delivery
+    // events when it is absent.
+    const inbox = (this.ctx.session as unknown as {
+      inbox?: { list?: (input: { sessionID: string }) => Promise<readonly { id: string }[]> }
+    }).inbox
+    if (typeof inbox?.list === "function") {
+      try {
+        const items = await inbox.list({ sessionID })
+        return Math.max(tracked, items.length)
+      } catch {
+        return tracked
+      }
+    }
+    return tracked
   }
 
   async pendingPermissions(sessionID: string) {
@@ -300,6 +382,7 @@ export class OpenCodePluginAdapter implements HostPort {
   async admit(input: AdmitInput): Promise<{ inboxID?: string }> {
     const result = await this.ctx.session.synthetic({
       sessionID: input.sessionID as never,
+      ...(input.id ? { id: input.id } : {}),
       text: input.text,
       ...(input.description ? { description: input.description } : {}),
       metadata: input.metadata as never,
@@ -308,6 +391,26 @@ export class OpenCodePluginAdapter implements HostPort {
     const inboxID = (result as { id?: string }).id
     if (inboxID) this.noteInbox(input.sessionID, inboxID, "enqueued")
     return inboxID ? { inboxID } : {}
+  }
+
+  async cancelAdmission(sessionID: string, inboxID: string): Promise<void> {
+    const inbox = (this.ctx.session as unknown as {
+      inbox?: { cancel?: (input: { sessionID: string; inboxID: string }) => Promise<void> }
+    }).inbox
+    if (typeof inbox?.cancel !== "function") {
+      // The V2 plugin SessionDomain type does not expose inbox cancellation yet. Interrupting the
+      // session is the next-best way to stop a prompt that has not started; the durable fence still
+      // prevents any further admission.
+      await this.ctx.session.interrupt({ sessionID: sessionID as never, resume: false })
+      return
+    }
+    try {
+      await inbox.cancel({ sessionID, inboxID })
+      this.noteInbox(sessionID, inboxID, "settled")
+    } catch (error) {
+      this.log("could not cancel a queued admission", { sessionID, inboxID, error: String(error) })
+      throw error
+    }
   }
 
   async interrupt(sessionID: string, resume: boolean): Promise<void> {
@@ -369,15 +472,20 @@ export class OpenCodePluginAdapter implements HostPort {
       const status = await this.ctx.vcs.status()
       const files = status.data ?? []
       const changedFiles = files.map((file) => file.file)
-      const fingerprint = hash(
-        files
-          .map((file) => `${file.file}:${file.status}:${file.additions}:${file.deletions}`)
-          .sort()
-          .join("|"),
-      )
-      return { changedFiles, fingerprint, vcs: "git" }
+      let diffs: readonly WorkspaceDiffEntry[] | undefined
+      try {
+        const result = await this.ctx.vcs.diff({ mode: "working", context: 0, untracked: "files" })
+        diffs = result.data ?? []
+      } catch (error) {
+        // Some VCS providers expose status but not diff output. Fall back to metadata, and let the
+        // controller treat every cached verdict as stale.
+        this.log("workspace diff is unavailable; falling back to a metadata fingerprint", { error: String(error) })
+        diffs = undefined
+      }
+      const { fingerprint, contentAware } = workspaceFingerprint(files, diffs)
+      return { changedFiles, fingerprint, vcs: "git", fingerprintKind: contentAware ? "content" : "metadata" }
     } catch {
-      return { changedFiles: [], fingerprint: "no-vcs", vcs: "none" }
+      return { changedFiles: [], fingerprint: "no-vcs", vcs: "none", fingerprintKind: "none" }
     }
   }
 

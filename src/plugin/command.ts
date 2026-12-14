@@ -106,8 +106,11 @@ function parseRest(spec: string, now: number, index: number): WaitCondition | un
   const id = `rest${index}`
   switch (rawKind.trim().toLowerCase()) {
     case "time": {
-      const at = parseDuration(value)
-      if (at === undefined || at < now) return undefined
+      const parsed = parseDuration(value)
+      if (parsed === undefined) return undefined
+      // A duration ("10m") is relative; a parseable date or epoch is absolute. Reject the past.
+      const at = parsed < now ? now + parsed : parsed
+      if (!Number.isFinite(at) || at <= now) return undefined
       return { id, kind: "time", at, reason: `scheduled for ${new Date(at).toISOString()}` }
     }
     case "interval": {

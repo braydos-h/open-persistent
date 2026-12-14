@@ -45,6 +45,10 @@ describe("command parser", () => {
     const external = parseCommand('watch --rest "external:gh run list@2m"', context)
     if (external.kind !== "start") throw new Error("expected start")
     expect(external.options.restUntil?.[0]).toMatchObject({ kind: "external", command: "gh run list", intervalMs: 120_000 })
+
+    const time = parseCommand("wait --rest time:10m", context)
+    if (time.kind !== "start") throw new Error("expected start")
+    expect(time.options.restUntil?.[0]).toMatchObject({ kind: "time", at: now + 600_000 })
   })
 
   it("rejects traversal in a file wake condition", () => {

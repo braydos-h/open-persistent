@@ -10,6 +10,7 @@ import {
   wakePrompt,
 } from "../../src/context/prompts.js"
 import { createContract } from "../../src/core/goal-contract.js"
+import { renderGoalContext } from "../../src/context/checkpoint.js"
 import type { RoundEvidence } from "../../src/progress/stagnation.js"
 
 const contract = createContract({
@@ -92,5 +93,24 @@ describe("prompts", () => {
     expect(prompt).toContain("never force-push")
     // Evidence is fenced, so a repository file cannot break out of it.
     expect(prompt).toMatch(/```/)
+  })
+
+  it("keeps the user objective verbatim in the durable goal context", () => {
+    const objective = "Rotate the token in the example: token = sk-abcdefghijklmnop1234567890"
+    const run = createContract({
+      runID: "run_verbatim",
+      sessionID: "ses_verbatim",
+      projectID: "p",
+      directory: "/w",
+      workspaceCanonical: "/w",
+      objective,
+      owner: "boot",
+      now: 1,
+      leaseMs: 1_000,
+    })
+    const context = renderGoalContext(run)
+    // The objective is user data, not evidence: redaction must not silently rewrite the task.
+    expect(context).toContain(objective)
+    expect(context).toContain("<untrusted_objective>")
   })
 })

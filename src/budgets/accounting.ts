@@ -12,6 +12,7 @@ export interface UsageDelta {
   readonly modelCalls?: number
   readonly reviewerCalls?: number
   readonly child?: boolean
+  readonly source?: "step" | "title" | "compaction" | "generate"
 }
 
 export function emptyUsage(): UsageSnapshot {
@@ -41,6 +42,10 @@ function totalOf(usage: Pick<UsageSnapshot, "inputTokens" | "outputTokens" | "re
 /**
  * Fold a delta into a snapshot. Usage is monotonic: a delta can only increase the counters, which
  * makes double delivery detectable rather than silently inflating totals.
+ *
+ * Child deltas are included in the top-level counters *and* recorded in the child subtotal. The
+ * top-level counters are therefore the total spend of the run (parent + children), while
+ * `childTokens`/`childCostUsd` answer "how much of it came from subagents".
  */
 export function applyDelta(usage: UsageSnapshot, delta: UsageDelta): UsageSnapshot {
   const base: UsageSnapshot = {
@@ -52,20 +57,42 @@ export function applyDelta(usage: UsageSnapshot, delta: UsageDelta): UsageSnapsh
     cacheWriteTokens: usage.cacheWriteTokens + (delta.cacheWrite ?? 0),
     modelCalls: usage.modelCalls + (delta.modelCalls ?? 0),
     reviewerCalls: usage.reviewerCalls + (delta.reviewerCalls ?? 0),
+    costKnown: delta.costUsd === undefined ? false : usage.costKnown,
+    costUsd: usage.costUsd + (delta.costUsd ?? 0),
   }
-  const withCost: UsageSnapshot = delta.child
-    ? {
-        ...base,
-        childTokens: usage.childTokens + (delta.input ?? 0) + (delta.output ?? 0) + (delta.reasoning ?? 0),
-        childCostKnown: delta.costUsd === undefined ? false : usage.childCostKnown,
-        childCostUsd: usage.childCostUsd + (delta.costUsd ?? 0),
-      }
-    : {
-        ...base,
-        costKnown: delta.costUsd === undefined ? false : usage.costKnown,
-        costUsd: usage.costUsd + (delta.costUsd ?? 0),
-      }
-  return { ...withCost, totalTokens: totalOf(withCost) }
+  if (!delta.child) return { ...base, totalTokens: totalOf(base) }
+  const child: UsageSnapshot = {
+    ...base,
+    childTokens:
+      usage.childTokens +
+      (delta.input ?? 0) +
+      (delta.output ?? 0) +
+      (delta.reasoning ?? 0) +
+      (delta.cacheRead ?? 0) +
+      (delta.cacheWrite ?? 0),
+    childCostKnown: delta.costUsd === undefined ? false : usage.childCostKnown,
+    childCostUsd: usage.childCostUsd + (delta.costUsd ?? 0),
+  }
+  return { ...child, totalTokens: totalOf(child) }
+}
+
+/** Convert a host token report into a snapshot. */
+export function usageOf(tokens: {
+  input?: number
+  output?: number
+  reasoning?: number
+  cacheRead?: number
+  cacheWrite?: number
+}, costUsd?: number): UsageSnapshot {
+  const base = emptyUsage()
+  const withTokens = applyDelta(base, {
+    ...(tokens.input === undefined ? {} : { input: tokens.input }),
+    ...(tokens.output === undefined ? {} : { output: tokens.output }),
+    ...(tokens.reasoning === undefined ? {} : { reasoning: tokens.reasoning }),
+    ...(tokens.cacheRead === undefined ? {} : { cacheRead: tokens.cacheRead }),
+    ...(tokens.cacheWrite === undefined ? {} : { cacheWrite: tokens.cacheWrite }),
+  })
+  return costUsd === undefined ? { ...withTokens, costKnown: false } : applyDelta(withTokens, { costUsd })
 }
 
 /** Replace the snapshot with an authoritative reconciliation (never lower than what we already counted). */
@@ -86,6 +113,31 @@ export function reconcile(usage: UsageSnapshot, observed: UsageSnapshot): UsageS
     childCostKnown: usage.childCostKnown && observed.childCostKnown,
   }
   return { ...merged, totalTokens: totalOf(merged) }
+}
+
+/**
+ * Reconcile a child session's cumulative usage.
+ *
+ * A child may be visible twice (event deltas plus its cumulative session totals), so this only
+ * raises the child subtotal and never adds it on top of the parent counters a second time. The
+ * total-cost/token lower bound also includes child usage for hosts that report child spend only in
+ * the child session.
+ */
+export function reconcileChild(usage: UsageSnapshot, observed: UsageSnapshot, parentObserved?: UsageSnapshot): UsageSnapshot {
+  const childTokens = Math.max(usage.childTokens, observed.totalTokens)
+  const childCostUsd = Math.max(usage.childCostUsd, observed.costUsd)
+  const parentTokens = parentObserved?.totalTokens ?? Math.max(0, usage.totalTokens - usage.childTokens)
+  const parentCost = parentObserved?.costUsd ?? Math.max(0, usage.costUsd - usage.childCostUsd)
+  const merged: UsageSnapshot = {
+    ...usage,
+    childTokens,
+    childCostUsd,
+    // Keep the component sum and the child lower bound; never double count.
+    totalTokens: Math.max(usage.totalTokens, totalOf(usage), parentTokens + childTokens),
+    costUsd: Math.max(usage.costUsd, parentCost + childCostUsd),
+    childCostKnown: usage.childCostKnown && observed.costKnown,
+  }
+  return merged
 }
 
 export function addTime(usage: UsageSnapshot, wallMs: number, activeMs: number): UsageSnapshot {
@@ -130,10 +182,14 @@ export function evaluateBudgets(
   check(usage.inputTokens, budgets.maxInputTokens, "input tokens", true)
   check(usage.outputTokens, budgets.maxOutputTokens, "output tokens", true)
   check(usage.totalTokens, budgets.maxTotalTokens, "total tokens", true)
-  // Cost can only be enforced when the provider reports it.
+  // Cost can only be enforced when the provider reports it, for the parent and every child. A known
+  // partial total that already exceeds the cap is still decisive even if another call is unknown.
   if (budgets.maxCostUsd > 0) {
-    if (!usage.costKnown) warnings.push("cost limit cannot be enforced: provider did not report cost")
-    else check(usage.costUsd, budgets.maxCostUsd, "estimated cost", true)
+    if (!usage.costKnown || !usage.childCostKnown) {
+      if (usage.costUsd >= budgets.maxCostUsd)
+        reasons.push(`estimated cost exhausted (${formatNumber(usage.costUsd)} / ${formatNumber(budgets.maxCostUsd)}; some calls did not report cost)`)
+      else warnings.push("cost limit cannot be enforced in full: provider did not report cost for every call")
+    } else check(usage.costUsd, budgets.maxCostUsd, "estimated cost", true)
   }
   // Consecutive failures are reported here for visibility, but the controller decides what they
   // mean: a failing check is not a spent budget.
@@ -145,7 +201,7 @@ export function evaluateBudgets(
     wallTimeMs: Math.max(0, budgets.maxWallTimeMs - usage.wallTimeMs),
     activeTimeMs: budgets.maxActiveTimeMs > 0 ? Math.max(0, budgets.maxActiveTimeMs - usage.activeTimeMs) : 0,
     totalTokens: budgets.maxTotalTokens > 0 ? Math.max(0, budgets.maxTotalTokens - usage.totalTokens) : 0,
-    costUsd: budgets.maxCostUsd > 0 && usage.costKnown ? Math.max(0, budgets.maxCostUsd - usage.costUsd) : null,
+    costUsd: budgets.maxCostUsd > 0 && usage.costKnown && usage.childCostKnown ? Math.max(0, budgets.maxCostUsd - usage.costUsd) : null,
   }
 
   return {
@@ -186,6 +242,8 @@ export function extendBudgets(
     if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
       throw new Error(`Budget ${key} must be a finite, non-negative number.`)
     if (!(key in next)) throw new Error(`Unknown budget field: ${key}`)
+    if (key === "maxIterations" && value <= 0) throw new Error("maxIterations must be greater than zero.")
+    if (key === "warnAt" && (value <= 0 || value >= 1)) throw new Error("warnAt must be between 0 and 1 (exclusive).")
     next[key] = value
   }
   return next as unknown as BudgetConfig

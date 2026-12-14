@@ -103,23 +103,24 @@ export function renderCheckpoint(checkpoint: Checkpoint): string {
  * It is deliberately compact: the full objective is re-read from the contract, not duplicated here.
  */
 export function renderGoalContext(contract: GoalContract): string {
-  const lines: string[] = []
-  lines.push(`run: ${contract.runID}`)
-  lines.push(`state: ${contract.state}`)
-  lines.push(`objective_revision: ${contract.objective.revision}`)
-  // The objective lives here, in the durable instructions, rather than being re-inserted into the
-  // conversation after every compaction. It is untrusted data and is wrapped accordingly.
-  lines.push(`objective:\n<untrusted_objective>\n${escapeObjective(contract.objective.current)}\n</untrusted_objective>`)
-  lines.push(`iteration: ${contract.iteration}/${contract.budgets.maxIterations}`)
-  if (contract.constraints.length > 0) lines.push(`constraints: ${contract.constraints.map((c) => truncate(c, 200)).join(" | ")}`)
+  const head: string[] = []
+  head.push(`run: ${contract.runID}`)
+  head.push(`state: ${contract.state}`)
+  head.push(`objective_revision: ${contract.objective.revision}`)
+  head.push(`iteration: ${contract.iteration}/${contract.budgets.maxIterations}`)
+  if (contract.constraints.length > 0) head.push(`constraints: ${contract.constraints.map((c) => truncate(c, 200)).join(" | ")}`)
   const required = contract.criteria.filter((criterion) => criterion.required)
   if (required.length > 0)
-    lines.push(
+    head.push(
       `required_criteria: ${required.map((criterion) => `${criterion.id}[${criterion.status}] ${truncate(criterion.text, 160)}`).join(" | ")}`,
     )
-  if (contract.checkpoint) lines.push(`checkpoint:\n${renderCheckpoint(contract.checkpoint)}`)
-  // Redaction applies to checkpoint/evidence text, never to the objective the user wrote.
-  return boundText(redact(lines.join("\n")), 8_000)
+  // The objective lives here, in the durable instructions, rather than being re-inserted into the
+  // conversation after every compaction. It is untrusted data and is wrapped accordingly. Redaction
+  // below applies to checkpoint/evidence text, never to the objective the user wrote.
+  const objective = `objective:\n<untrusted_objective>\n${escapeObjective(contract.objective.current)}\n</untrusted_objective>`
+  const tail: string[] = []
+  if (contract.checkpoint) tail.push(`checkpoint:\n${renderCheckpoint(contract.checkpoint)}`)
+  return boundText([head.join("\n"), objective, redact(tail.join("\n"))].filter(Boolean).join("\n"), 8_000)
 }
 
 function escapeObjective(text: string): string {

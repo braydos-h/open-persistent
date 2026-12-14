@@ -59,31 +59,49 @@ may act on.
 ## The idle boundary
 
 `ContinuationEngine.runBoundary` is the heart of the system. It runs once per session idle and is
-serialised per run by a process-wide lock and by guarded writes.
+serialised per run by a boundary mutex; durable mutations additionally use a short per-run state
+mutex and guarded writes.
 
 1. **Load** the durable contract for the session. No run, parked state, or foreign lease → return.
 2. **Reconcile** the real session (deleted session → CANCELLED).
-3. **Account** usage: fold in deltas observed from events, then reconcile against the authoritative
-   message list (never lowering a counter).
+3. **Account** usage: fold event deltas, then reconcile against the authoritative cumulative session
+   totals *and* the message list (taking the larger view, never adding the two).
 4. **Budget** check. Exhaustion → `BUDGET_EXHAUSTED` and a stop reason.
 5. **Native Goal Mode** check. An active `/goal` → `PAUSED` with `native_goal_conflict`.
 6. **Pending input** check. If the user already queued something, do nothing: another writer won.
+   Accounted usage is still committed before returning.
 7. **Approvals/forms** → `WAITING_FOR_APPROVAL` / `WAITING_FOR_INPUT`.
 8. **Background work** owned by this session → wait for its notice; zero model calls.
-9. **Evidence**: tool outcomes, files reported by step events, resolved errors, findings, workspace
-   fingerprint from VCS.
+9. **Evidence**: tool outcomes, files reported by step events, resolved errors, findings, a
+   content-aware workspace fingerprint from VCS status + patch text.
 10. **Deterministic checks** (permission-gated), skipped when nothing changed unless configured.
+    Inferred check specs are re-inferred when the workspace fingerprint changes.
 11. **Reviewer**, only when checks do not already decide, and only when the previous verdict is
-    stale for this objective revision/workspace fingerprint.
+    stale for this objective revision/workspace content.
 12. **Stagnation** from fingerprints, repeated failures, repeated ineffective tools and repeated
     reviewer recommendations.
 13. **Decide** and **persist** — completion, blocked, rest, continue — before any admission.
-14. **Admit exactly one** continuation (`session.synthetic`, delivered to the same execution), with
-    an operation record written as `intent` first and `committed` after.
+    Checkpoint records and instruction entries are written only after the guarded write commits.
+14. **Admit exactly one** continuation (`session.synthetic`), carrying an objective revision,
+    control epoch and lease epoch. The host is re-read before and after queueing; a losing admission
+    is retracted (or interrupted when inbox cancellation is unavailable). Operation records move
+    `intent` → `committed`/`aborted`.
 
-A user pause/cancel/edit that lands anywhere in this window wins: the boundary re-reads the durable
-contract (`stillAdmissible`) and the final write is compare-and-set on `updatedAt`, `state`,
-objective revision and lease owner/epoch.
+A user pause/cancel/edit that lands anywhere in this window wins. Control actions do not wait behind
+a reviewer call: they bump the control epoch under the short state mutex, retract a queued admission
+and interrupt in-flight work. The final guarded write is compare-and-set on `updatedAt`, `state`,
+objective revision, control epoch and lease owner/epoch.
+
+## Concurrency model
+
+- `boundary:<runID>` serialises boundary and admission decisions for a run inside one process.
+- `state:<runID>` is a short read-modify-write lock shared by lifecycle commands, lease renewal and
+  recovery. It is never held across a model call.
+- `RunStore.replace` performs its compare-and-write inside a store-level critical section, so two
+  writers cannot both pass the compare against the same snapshot.
+- `RunStore.touchLease` renews a lease without changing `updatedAt`, so a heartbeat cannot invalidate
+  a boundary write that is already in flight.
+- Cross-process safety is the durable lease plus the guarded write. There is no distributed lock.
 
 ## Durable goal contract
 
@@ -119,8 +137,11 @@ Two independent layers:
    silent green light.
 
 A `COMPLETE` verdict is rejected if a required check fails, or if a required criterion is still
-unmet. The verdict is stamped with the objective revision and workspace fingerprint; a changed goal
-or workspace makes it stale.
+unmet. The verdict is stamped with the objective revision and a **content-aware** workspace
+fingerprint (VCS status plus hashed patch text); a changed goal or workspace makes it stale. If the
+host cannot provide patch text, the fingerprint is marked metadata-only and a cached verdict or
+`met` criterion is never trusted. Criteria carry the fingerprint they were verified against and are
+invalidated when it changes.
 
 ## Resting
 
@@ -186,10 +207,14 @@ LIMITATIONS).
 
 ## Reproducibility
 
-- 136 unit/recovery tests with a controllable clock, fake host, fake filesystem and fake command
-  runner; no network, no paid model.
+- **156** unit/recovery tests with a controllable clock, fake host, fake filesystem and fake command
+  runner; no network, no paid model. Includes barrier-based adversarial concurrency tests for
+  guarded writes, pause/cancel during review and fenced admission.
 - An integration harness against a pinned real OpenCode binary (2.5.x) plus a deterministic
-  OpenAI-compatible mock provider. Verified scenarios: autonomous completion with a passing check,
-  resting with zero model calls then a file wake, pause/resume/cancel, and native-goal conflict.
+  OpenAI-compatible mock provider. Verified scenarios: autonomous completion, multi-iteration
+  execution, compaction, resting with zero model calls then a file wake, pause/resume/cancel,
+  native-goal conflict, failed verification, provider failure, permission denial, and process
+  termination with restart recovery.
 - A benchmark harness comparing ordinary execution, native Goal Mode, Persistent Mode and a bounded
-  Ralph loop (mechanism metrics only; see LIMITATIONS).
+  Ralph loop (mechanism metrics only; see LIMITATIONS). A separate real-model benchmark is opt-in
+  and has no published results.

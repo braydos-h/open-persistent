@@ -10,7 +10,7 @@
  * Version of the persisted goal-contract shape. Bump when the stored structure changes and add a
  * migration in `persistence/migrations.ts`.
  */
-export const CURRENT_SCHEMA_VERSION = 2
+export const CURRENT_SCHEMA_VERSION = 3
 
 /** Lifecycle states of a persistent run. */
 export const RUN_STATES = [
@@ -78,6 +78,11 @@ export interface Criterion {
   readonly status: "unknown" | "met" | "unmet"
   /** Evidence that established the status, as observed by the host. */
   readonly evidence?: string
+  /**
+   * Content-aware workspace fingerprint the evidence was observed against. A `met` criterion whose
+   * fingerprint no longer matches the workspace is stale: it cannot gate completion.
+   */
+  readonly verifiedFingerprint?: string
   readonly updatedAt: number
 }
 
@@ -113,17 +118,12 @@ export interface CheckResult {
 
 export interface VerificationConfig {
   readonly enabled: boolean
-  /** `"inherit"` uses the session's model through `session.generate`. */
-  readonly reviewerModel: "inherit" | { readonly providerID: string; readonly modelID: string }
-  readonly reviewerRetries: number
   /** Deterministic checks. `"auto"` infers them from the workspace. */
   readonly checks: "auto" | readonly CheckSpec[]
   /** Run checks at every idle boundary instead of only when work appears finished. */
   readonly runEveryBoundary: boolean
   /** Overall deadline for one verification pass. */
   readonly timeoutMs: number
-  /** Require an explicit model signal that work is finished before spending a reviewer call. */
-  readonly reviewerOnlyWhenChecksDecide: boolean
 }
 
 export interface BudgetConfig {
@@ -327,6 +327,23 @@ export interface Lease {
   readonly expiresAt: number
 }
 
+/**
+ * Fenced admission record. A continuation is only allowed to remain queued while the objective
+ * revision, control epoch and lease epoch it was issued under are still current. Pause, cancel,
+ * objective edits, resume and recovery bump `controlEpoch`, which invalidates an in-flight
+ * admission without having to overwrite it.
+ */
+export interface AdmissionToken {
+  readonly opID: string
+  readonly inboxID?: string
+  readonly iteration: number
+  readonly objectiveRevision: number
+  readonly controlEpoch: number
+  readonly leaseEpoch: number
+  readonly at: number
+  readonly status: "queued" | "delivered" | "retracted" | "rejected"
+}
+
 /** A durable operation record used for idempotency and crash reconciliation. */
 export interface OperationRecord {
   readonly opID: string
@@ -412,6 +429,10 @@ export interface GoalContract {
   readonly stopReason?: StopReason
 
   readonly lease: Lease
+  /** Monotonic fence bumped by every user control action and objective revision. */
+  readonly controlEpoch: number
+  /** The most recent continuation admission, used to retract a queued prompt after a fence change. */
+  readonly admission?: AdmissionToken
   readonly lastOp?: OperationRecord
   readonly deniedCommands: readonly string[]
   readonly autoResumeAfterRestart: boolean

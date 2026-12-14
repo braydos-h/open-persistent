@@ -53,6 +53,9 @@ function plan(body) {
   const last = messages[messages.length - 1]
   const named = /([A-Za-z0-9_.-]+\.txt)/.exec(text)
   const file = body.mockFile ?? named?.[1] ?? "MIGRATED.txt"
+  const multi = /MOCK_MULTI/.test(text)
+  const failVerification = /MOCK_FAIL_VERIFY/.test(text)
+  const toolTurns = messages.filter((message) => message?.role === "assistant" && Array.isArray(message.tool_calls)).length
 
   if (/you are now the reviewer/i.test(text) || /reply with exactly one json object/i.test(text))
     return {
@@ -68,6 +71,30 @@ function plan(body) {
       }),
     }
   if (/generate a title|summarize the conversation/i.test(text)) return { kind: "text", text: "Persistent migration" }
+
+  if (failVerification) {
+    if (last && last.role === "tool") return { kind: "text", text: "Done. I believe the check should pass now." }
+    return {
+      kind: "tool",
+      name: "write",
+      arguments: JSON.stringify({ path: "WRONG.txt", content: "not the expected file\n" }),
+    }
+  }
+
+  if (multi) {
+    // One write per turn. The boundary has to continue two more times before STEP3.txt exists, so
+    // the integration test exercises real multi-iteration execution rather than one long agent turn.
+    if (last && last.role === "tool") return { kind: "text", text: `Step ${toolTurns} complete.` }
+    if (toolTurns < 3) {
+      return {
+        kind: "tool",
+        name: "write",
+        arguments: JSON.stringify({ path: `STEP${toolTurns + 1}.txt`, content: `step ${toolTurns + 1}\n` }),
+      }
+    }
+    return { kind: "text", text: "All steps are complete." }
+  }
+
   if (last && last.role === "tool")
     return { kind: "text", text: `Done. ${file} exists and the required checks pass.` }
   return {
@@ -99,12 +126,23 @@ export function startMockProvider(options = {}) {
     request.on("data", (chunk) => {
       raw += chunk
     })
-    request.on("end", () => {
+    request.on("end", async () => {
       let body = {}
       try {
         body = JSON.parse(raw)
       } catch {
         body = {}
+      }
+      const conversation = allText(Array.isArray(body.messages) ? body.messages : [])
+      if (/MOCK_SLOW/.test(conversation)) await new Promise((resolve) => setTimeout(resolve, 500))
+      if (
+        /MOCK_PROVIDER_FAIL/.test(conversation) &&
+        /you are now the reviewer|reply with exactly one json object/i.test(conversation)
+      ) {
+        requests.push({ at: Date.now(), stream: body.stream === true, toolCount: 0, decision: "error", prompt: lastUserText(body.messages ?? []).slice(0, 200) })
+        response.writeHead(401, { "content-type": "application/json" })
+        response.end(JSON.stringify({ error: { message: "mock provider failure (MOCK_PROVIDER_FAIL)", type: "authentication_error" } }))
+        return
       }
       const decision = plan(body)
       requests.push({
@@ -148,6 +186,18 @@ export function startMockProvider(options = {}) {
           )
           response.write(sseChunk(completionChunk({ id, model, delta: {}, finish: "tool_calls" })))
         }
+        // OpenAI streaming reports usage in a final chunk with no choices. The host uses it, so the
+        // integration tests can assert real token accounting rather than a synthetic zero.
+        response.write(
+          sseChunk({
+            id,
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model,
+            choices: [],
+            usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+          }),
+        )
         response.write("data: [DONE]\n\n")
         response.end()
         return

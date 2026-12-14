@@ -34,6 +34,16 @@ const MIGRATIONS: readonly Migration[] = [
       return next
     },
   },
+  {
+    from: 2,
+    to: 3,
+    describe: "add the control-epoch fence and admission tracking",
+    apply(raw) {
+      const next = { ...raw }
+      if (typeof next["controlEpoch"] !== "number" || !Number.isFinite(next["controlEpoch"])) next["controlEpoch"] = 0
+      return next
+    },
+  },
 ]
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -56,9 +66,17 @@ export function validateContract(raw: unknown): GoalContract | undefined {
   if (!isRecord(lease) || typeof lease["owner"] !== "string" || typeof lease["expiresAt"] !== "number") return undefined
 
   const contract = raw as unknown as GoalContract
+  const { admission: rawAdmission, ...withoutAdmission } = contract
+  const admission =
+    isRecord(rawAdmission) &&
+    typeof rawAdmission["opID"] === "string" &&
+    typeof rawAdmission["objectiveRevision"] === "number" &&
+    typeof rawAdmission["controlEpoch"] === "number"
+      ? (rawAdmission as unknown as GoalContract["admission"])
+      : undefined
   // Fill anything a migration may legitimately have left out, without inventing semantics.
   return {
-    ...contract,
+    ...withoutAdmission,
     constraints: Array.isArray(contract.constraints) ? contract.constraints : [],
     criteria: Array.isArray(contract.criteria) ? contract.criteria : [],
     verification: { ...DEFAULT_VERIFICATION, ...(contract.verification ?? {}) },
@@ -70,6 +88,8 @@ export function validateContract(raw: unknown): GoalContract | undefined {
     history: Array.isArray(contract.history) ? contract.history : [],
     progress: contract.progress ?? EMPTY_PROGRESS,
     deniedCommands: Array.isArray(contract.deniedCommands) ? contract.deniedCommands : [],
+    controlEpoch: typeof contract.controlEpoch === "number" && Number.isFinite(contract.controlEpoch) ? contract.controlEpoch : 0,
+    ...(admission ? { admission } : {}),
     reviewer: contract.reviewer ?? { model: "inherit", retries: 2, readOnly: true },
     checkpointCount: typeof contract.checkpointCount === "number" ? contract.checkpointCount : 0,
     iteration: typeof contract.iteration === "number" ? contract.iteration : 0,

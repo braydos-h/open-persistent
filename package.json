@@ -1,6 +1,6 @@
 {
   "name": "opencode-persistent",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Persistent Mode for OpenCode: durable, verified, event-driven autonomous execution that works with any model.",
   "license": "Apache-2.0",
   "type": "module",
@@ -30,14 +30,23 @@
       "types": "./src/tui.tsx",
       "import": "./dist/tui.js"
     },
-    "./core": "./src/core/index.ts",
-    "./testing": "./src/testing/index.ts"
+    "./core": {
+      "types": "./src/core/index.ts",
+      "import": "./dist/core.js"
+    },
+    "./testing": {
+      "types": "./src/testing/index.ts",
+      "import": "./dist/testing.js"
+    }
   },
   "files": [
     "dist",
     "src",
     "docs",
+    "scripts",
+    "benchmarks",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "engines": {
@@ -45,14 +54,17 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run tests/unit tests/recovery",
     "test:unit": "vitest run tests/unit",
     "test:recovery": "vitest run tests/recovery",
     "test:integration": "npm run build && vitest run tests/integration",
     "test:e2e": "npm run build && node tests/integration/harness.mjs",
+    "verify:package": "npm run build && node scripts/verify-package.mjs",
     "bench": "npm run build && node benchmarks/run.mjs",
-    "check": "npm run typecheck && npm run test && npm run build"
+    "bench:real": "npm run build && node benchmarks/real-model.mjs",
+    "check": "npm run typecheck && npm run test && npm run build && npm run verify:package"
   },
   "dependencies": {},
   "devDependencies": {

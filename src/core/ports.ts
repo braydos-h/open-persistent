@@ -60,6 +60,15 @@ export interface SessionInfo {
   readonly directory?: string
   readonly title?: string
   readonly archived?: boolean
+  /** Cumulative session usage reported by the host, when available. */
+  readonly tokens?: {
+    readonly input: number
+    readonly output: number
+    readonly reasoning: number
+    readonly cacheRead: number
+    readonly cacheWrite: number
+  }
+  readonly costUsd?: number
 }
 
 export interface UsageDeltaEvent {
@@ -122,6 +131,12 @@ export interface WorkspaceState {
   readonly changedFiles: readonly string[]
   readonly fingerprint: string
   readonly vcs: "git" | "none" | "unknown"
+  /**
+   * `content` means the fingerprint hashes changed content, so it can safely distinguish two edits
+   * with the same status and line counts. `metadata` (status/line counts only) and `none` are not
+   * strong enough to reuse a reviewer verdict or a `met` criterion.
+   */
+  readonly fingerprintKind?: "content" | "metadata" | "none"
 }
 
 export interface AdmitInput {
@@ -173,6 +188,12 @@ export interface HostPort {
   lastAssistantText(sessionID: string): Promise<string | undefined>
 
   admit(input: AdmitInput): Promise<{ inboxID?: string }>
+  /**
+   * Remove a queued (not yet delivered) admitted prompt. Used to retract an admission that lost a
+   * fence race with pause/cancel/edit. Implementations must not throw when the host has no inbox
+   * API; the controller falls back to interrupting the session.
+   */
+  cancelAdmission(sessionID: string, inboxID: string): Promise<void>
   interrupt(sessionID: string, resume: boolean): Promise<void>
   compact(sessionID: string): Promise<void>
   putInstructionEntry(sessionID: string, key: string, value: string): Promise<void>

@@ -30,7 +30,7 @@ EOF
 cat > "$DEST/package.json" <<'EOF'
 {
   "name": "opencode-persistent",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "exports": { ".": "./index.js", "./tui": "./tui.js", "./rpc": "./dist/rpc.js" }
 }

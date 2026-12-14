@@ -37,42 +37,46 @@ export function makeProject(providerBaseURL, options = {}) {
     path.join(pluginDir, "package.json"),
     JSON.stringify({
       name: "opencode-persistent",
-      version: "0.1.0",
+      version: "0.2.0",
       type: "module",
       exports: { ".": "./index.js", "./tui": "./tui.js", "./rpc": "./dist/rpc.js" },
     }),
   )
   const config = {
     $schema: "https://opencode.ai/config.json",
-    model: "mock/mock-model",
-    permissions: [
+    model: options.model ?? "mock/mock-model",
+    permissions: options.permissions ?? [
       { action: "edit", resource: "*", effect: "allow" },
       { action: "shell", resource: "*", effect: "allow" },
     ],
     ...(options.plugins === false ? {} : { plugins: ["./.opencode/plugins/opencode-persistent"] }),
-    providers: {
-      mock: {
-        name: "Mock",
-        package: "@opencode/ai/providers/openai-compatible",
-        settings: { baseURL: providerBaseURL },
-        models: {
-          "mock-model": {
-            name: "Mock Model",
-            capabilities: { tools: true },
-            limit: { context: 128000, output: 8192 },
+    ...(options.mock === false
+      ? {}
+      : {
+          providers: {
+            mock: {
+              name: "Mock",
+              package: "@opencode/ai/providers/openai-compatible",
+              settings: { baseURL: providerBaseURL },
+              models: {
+                "mock-model": {
+                  name: "Mock Model",
+                  capabilities: { tools: true },
+                  limit: { context: 128000, output: 8192 },
+                },
+              },
+            },
           },
-        },
-      },
-    },
+        }),
   }
   writeFileSync(path.join(project, "opencode.json"), JSON.stringify(config, null, 2))
   return project
 }
 
-export async function startServer(project, port) {
+export async function startServer(project, port, extraEnv = {}) {
   const child = spawn(OPENCODE_BIN, ["serve", "--port", String(port), "--print-logs"], {
     cwd: project,
-    env: { ...process.env, OPENCODE_PASSWORD: PASSWORD },
+    env: { ...process.env, OPENCODE_PASSWORD: PASSWORD, ...extraEnv },
     stdio: ["ignore", "pipe", "pipe"],
   })
   let log = ""

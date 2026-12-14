@@ -1,6 +1,11 @@
 import type { StoragePort } from "../core/ports.js"
 import type { Checkpoint, GoalContract, OperationRecord } from "../core/types.js"
+import { KeyedMutex, PROCESS_MUTEX } from "../core/lock.js"
 import { CURRENT_SCHEMA_VERSION, migrateContract } from "./migrations.js"
+
+function storeKey(runID: string): string {
+  return `store:${runID}`
+}
 
 /**
  * Durable store for goal contracts, operations and checkpoints.
@@ -12,7 +17,11 @@ import { CURRENT_SCHEMA_VERSION, migrateContract } from "./migrations.js"
  * from being overwritten by a decision the controller made a moment earlier.
  */
 export class RunStore {
-  constructor(private readonly storage: StoragePort) {}
+  private readonly mutex: KeyedMutex
+
+  constructor(private readonly storage: StoragePort, mutex: KeyedMutex = PROCESS_MUTEX) {
+    this.mutex = mutex
+  }
 
   static runKey(runID: string): string {
     return `run:${runID}`
@@ -32,7 +41,16 @@ export class RunStore {
 
   async put(contract: GoalContract): Promise<void> {
     await this.storage.set(RunStore.runKey(contract.runID), contract as unknown as never)
-    await this.storage.set(RunStore.sessionKey(contract.sessionID), contract.runID as unknown as never)
+    // Never let a stale write for an older terminal run clobber the index of a newer run in the
+    // same session. New runs link explicitly after creation.
+    const current = await this.storage.get(RunStore.sessionKey(contract.sessionID))
+    if (current === undefined || current === contract.runID)
+      await this.storage.set(RunStore.sessionKey(contract.sessionID), contract.runID as unknown as never)
+  }
+
+  /** Point a session index at a run. Used by `/persistent start` after creating a replacement run. */
+  async linkSession(sessionID: string, runID: string): Promise<void> {
+    await this.storage.set(RunStore.sessionKey(sessionID), runID as unknown as never)
   }
 
   async get(runID: string): Promise<GoalContract | undefined> {
@@ -43,8 +61,14 @@ export class RunStore {
 
   async bySession(sessionID: string): Promise<GoalContract | undefined> {
     const runID = await this.storage.get(RunStore.sessionKey(sessionID))
-    if (typeof runID !== "string") return undefined
-    return this.get(runID)
+    if (typeof runID === "string") {
+      const contract = await this.get(runID)
+      if (contract) return contract
+    }
+    // The session index is written after the run record. A crash in between leaves an orphaned run
+    // rather than silently losing the objective; recover it on a miss.
+    const runs = await this.list()
+    return runs.find((contract) => contract.sessionID === sessionID)
   }
 
   async list(): Promise<GoalContract[]> {
@@ -60,7 +84,10 @@ export class RunStore {
   async delete(runID: string): Promise<void> {
     const contract = await this.get(runID)
     await this.storage.remove(RunStore.runKey(runID))
-    if (contract) await this.storage.remove(RunStore.sessionKey(contract.sessionID))
+    if (contract) {
+      const current = await this.storage.get(RunStore.sessionKey(contract.sessionID))
+      if (current === contract.runID) await this.storage.remove(RunStore.sessionKey(contract.sessionID))
+    }
     for (const entry of await this.scanAll(`op:${runID}:`)) await this.storage.remove(entry.key)
     for (const entry of await this.scanAll(`ckpt:${runID}:`)) await this.storage.remove(entry.key)
   }
@@ -69,21 +96,61 @@ export class RunStore {
    * Guarded write: only applies when the stored contract still matches `expected`.
    * Returns the stored contract, or `undefined` when another writer won, so the caller can
    * re-read and decide again instead of overwriting a newer state.
+   *
+   * The compare and the write are one critical section inside this process. That is the strongest
+   * guarantee the plugin storage API offers; across processes the `updatedAt`/epoch compare still
+   * detects the loser, and the shared state mutex in the controller prevents two local writers from
+   * both passing the compare.
    */
   async replace(expected: GoalContract, next: GoalContract): Promise<GoalContract | undefined> {
-    const current = await this.get(expected.runID)
-    if (!current) return undefined
-    if (current.updatedAt !== expected.updatedAt) return undefined
-    if (current.state !== expected.state) return undefined
-    if (current.objective.revision !== expected.objective.revision) return undefined
-    if (current.lease.owner !== expected.lease.owner || current.lease.epoch !== expected.lease.epoch) return undefined
-    const stored: GoalContract = {
-      ...next,
-      schemaVersion: CURRENT_SCHEMA_VERSION,
-      updatedAt: Math.max(next.updatedAt, current.updatedAt + 1),
-    }
-    await this.put(stored)
-    return stored
+    return this.mutex.run(storeKey(expected.runID), async () => {
+      const current = await this.get(expected.runID)
+      if (!current) return undefined
+      if (current.updatedAt !== expected.updatedAt) return undefined
+      if (current.state !== expected.state) return undefined
+      if (current.objective.revision !== expected.objective.revision) return undefined
+      if (current.lease.owner !== expected.lease.owner || current.lease.epoch !== expected.lease.epoch) return undefined
+      if (current.controlEpoch !== expected.controlEpoch) return undefined
+      const stored: GoalContract = {
+        ...next,
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        updatedAt: Math.max(next.updatedAt, current.updatedAt + 1),
+      }
+      await this.put(stored)
+      return stored
+    })
+  }
+
+  /**
+   * Mark an admission as delivered without changing `updatedAt`. This is advisory recovery metadata;
+   * it must not invalidate a boundary write that is already in flight.
+   */
+  async markAdmissionDelivered(runID: string, inboxID: string): Promise<GoalContract | undefined> {
+    return this.mutex.run(storeKey(runID), async () => {
+      const current = await this.get(runID)
+      if (!current?.admission || current.admission.inboxID !== inboxID) return undefined
+      const stored: GoalContract = {
+        ...current,
+        admission: { ...current.admission, status: "delivered" },
+      }
+      await this.storage.set(RunStore.runKey(runID), stored as unknown as never)
+      return stored
+    })
+  }
+
+  /**
+   * Lease-only write. It deliberately preserves `updatedAt`: a heartbeat must not invalidate a
+   * boundary's in-flight guarded write, it only extends the owner's expiry.
+   */
+  async touchLease(runID: string, owner: string, epoch: number, expiresAt: number): Promise<GoalContract | undefined> {
+    return this.mutex.run(storeKey(runID), async () => {
+      const current = await this.get(runID)
+      if (!current) return undefined
+      if (current.lease.owner !== owner || current.lease.epoch !== epoch) return undefined
+      const stored: GoalContract = { ...current, lease: { ...current.lease, expiresAt } }
+      await this.storage.set(RunStore.runKey(runID), stored as unknown as never)
+      return stored
+    })
   }
 
   async putOperation(op: OperationRecord): Promise<void> {

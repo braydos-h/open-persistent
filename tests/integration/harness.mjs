@@ -28,7 +28,7 @@ let server
 try {
   project = makeProject(provider.baseURL)
   const port = await freePort()
-  server = await startServer(project, port)
+  server = await startServer(project, port, { OPENCODE_PERSISTENT_LEASE_MS: "3000" })
   const client = server.client
 
   // --- Scenario A: autonomous completion -------------------------------------------------
@@ -125,6 +125,164 @@ try {
       paused: paused.state,
       stop: goal?.stopReason?.code ?? null,
       refusedSecondStart: refused,
+    }
+  }
+
+  const cleanSteps = () => {
+    for (const name of ["STEP1.txt", "STEP2.txt", "STEP3.txt"]) rmSync(path.join(project, name), { force: true })
+  }
+
+  // --- Scenario F: multi-iteration execution ---------------------------------------------
+  {
+    cleanSteps()
+    const session = await newSession(client)
+    await command(
+      client,
+      session.id,
+      'Create the three step markers MOCK_MULTI --check "test -f STEP3.txt" --max-iterations 8',
+    )
+    const run = await waitFor(async () => {
+      const state = await runState(client, session.id)
+      return state && ["COMPLETED", "FAILED", "BUDGET_EXHAUSTED", "CANCELLED", "BLOCKED"].includes(state.state) ? state : undefined
+    }, 90_000)
+    results.multiIteration = {
+      state: run.state,
+      iteration: run.iteration,
+      checks: run.checkpoint?.testResults ?? [],
+      reviewerCalls: run.usage.reviewerCalls,
+      tokens: run.usage.totalTokens,
+    }
+  }
+
+  // --- Scenario G: context compaction mid-run --------------------------------------------
+  {
+    cleanSteps()
+    const session = await newSession(client)
+    await command(
+      client,
+      session.id,
+      'Create the three step markers MOCK_MULTI MOCK_SLOW --check "test -f STEP3.txt" --max-iterations 8',
+    )
+    await waitFor(async () => {
+      const state = await runState(client, session.id)
+      return state?.state === "RUNNING" && state.iteration >= 1 ? state : undefined
+    }, 30_000)
+    // Compact after at least one continuation, so the objective must survive a real compaction
+    // between turns rather than being compacted before any work started.
+    await client.session.compact({ sessionID: session.id })
+    const run = await waitFor(async () => {
+      const state = await runState(client, session.id)
+      return state && ["COMPLETED", "FAILED", "BUDGET_EXHAUSTED", "CANCELLED", "BLOCKED"].includes(state.state) ? state : undefined
+    }, 90_000)
+    results.compaction = {
+      state: run.state,
+      iteration: run.iteration,
+      checks: run.checkpoint?.testResults ?? [],
+      stop: run.stopReason?.code ?? null,
+    }
+  }
+
+  // --- Scenario H: failed verification never becomes completion --------------------------
+  {
+    const session = await newSession(client)
+    await command(
+      client,
+      session.id,
+      'This check must fail MOCK_FAIL_VERIFY --check "test -f NEVER.txt" --max-iterations 8',
+    )
+    const run = await waitFor(async () => {
+      const state = await runState(client, session.id)
+      return state && ["FAILED", "PAUSED", "BUDGET_EXHAUSTED", "COMPLETED", "CANCELLED", "BLOCKED"].includes(state.state) ? state : undefined
+    }, 90_000)
+    results.failedVerification = {
+      state: run.state,
+      stop: run.stopReason?.code ?? null,
+      checks: run.checkpoint?.testResults ?? [],
+      reviewerCalls: run.usage.reviewerCalls,
+    }
+  }
+
+  // --- Scenario I: provider failure handling ---------------------------------------------
+  {
+    const session = await newSession(client)
+    await command(client, session.id, 'Fail the provider MOCK_PROVIDER_FAIL --check "test -f NEVER.txt" --max-iterations 4')
+    const run = await waitFor(async () => {
+      const state = await runState(client, session.id)
+      return state && ["FAILED", "PAUSED", "BUDGET_EXHAUSTED", "COMPLETED", "CANCELLED"].includes(state.state) ? state : undefined
+    }, 90_000)
+    results.providerFailure = {
+      state: run.state,
+      stop: run.stopReason?.code ?? null,
+      consecutiveFailures: run.consecutiveFailures,
+    }
+  }
+
+  // --- Scenario J: permission denial on a verification command ---------------------------
+  {
+    const deniedProject = makeProject(provider.baseURL, {
+      permissions: [
+        { action: "edit", resource: "*", effect: "allow" },
+        { action: "shell", resource: "*", effect: "deny" },
+      ],
+    })
+    const deniedPort = await freePort()
+    const denied = await startServer(deniedProject, deniedPort, { OPENCODE_PERSISTENT_LEASE_MS: "3000" })
+    try {
+      const session = await newSession(denied.client)
+      await command(
+        denied.client,
+        session.id,
+        'Create a file but never run the shell check --check "test -f ALLOWED.txt" --max-iterations 6',
+      )
+      const run = await waitFor(async () => {
+        const state = await runState(denied.client, session.id)
+        return state && ["FAILED", "BUDGET_EXHAUSTED", "COMPLETED", "CANCELLED", "BLOCKED", "PAUSED"].includes(state.state) ? state : undefined
+      }, 90_000)
+      results.permissionDenied = {
+        state: run.state,
+        stop: run.stopReason?.code ?? null,
+        checks: run.checkpoint?.testResults ?? [],
+        reviewerCalls: run.usage.reviewerCalls,
+      }
+    } finally {
+      denied.child.kill("SIGKILL")
+      rmSync(deniedProject, { recursive: true, force: true })
+    }
+  }
+
+  // --- Scenario K: process termination and restart recovery ------------------------------
+  {
+    cleanSteps()
+    const session = await newSession(client)
+    const beforeStart = provider.count
+    await command(
+      client,
+      session.id,
+      'Create the three step markers MOCK_MULTI --check "test -f STEP3.txt" --auto-resume --max-iterations 8',
+    )
+    await waitFor(async () => (await runState(client, session.id))?.state === "RUNNING", 20_000)
+    await waitFor(async () => provider.count > beforeStart, 20_000)
+    const beforeKill = provider.count
+    server.child.kill("SIGKILL")
+    // The lease is configured at 3s for the harness; wait for it to expire before restarting.
+    await new Promise((resolve) => setTimeout(resolve, 4_000))
+    const restartedPort = await freePort()
+    server = await startServer(project, restartedPort, { OPENCODE_PERSISTENT_LEASE_MS: "3000" })
+    const restarted = server.client
+    const run = await waitFor(async () => {
+      const state = await runState(restarted, session.id)
+      return state && ["COMPLETED", "FAILED", "BUDGET_EXHAUSTED", "CANCELLED", "BLOCKED", "PAUSED"].includes(state.state) ? state : undefined
+    }, 90_000)
+    results.restart = {
+      state: run.state,
+      iteration: run.iteration,
+      stop: run.stopReason?.code ?? null,
+      callsBeforeKill: beforeKill,
+      callsAfterRestart: provider.count - beforeKill,
+      recovered:
+        run.state === "COMPLETED" &&
+        provider.count > beforeKill &&
+        run.history.some((entry) => /restart|recover/i.test(entry.message)),
     }
   }
 

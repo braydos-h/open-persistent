@@ -1,6 +1,6 @@
 import type { HostPort } from "../core/ports.js"
 import type { GoalContract } from "../core/types.js"
-import { ADMISSIBLE_STATES } from "../core/types.js"
+import { ADMISSIBLE_STATES, TERMINAL_STATES } from "../core/types.js"
 import { recordHistory, transition, withStop } from "../core/goal-contract.js"
 import type { RunStore } from "./store.js"
 
@@ -47,7 +47,7 @@ export async function planRecovery(deps: RecoveryDeps): Promise<readonly Recover
   const runs = await store.list()
 
   for (const contract of runs) {
-    if (contract.state === "CANCELLED") continue
+    if (TERMINAL_STATES.includes(contract.state)) continue
     const session = await host.sessionInfo(contract.sessionID)
     if (!session) {
       const cancelled = withStop(transition(contract, "CANCELLED", "the session no longer exists", now), {
@@ -69,24 +69,24 @@ export async function planRecovery(deps: RecoveryDeps): Promise<readonly Recover
       continue
     }
 
-    const aborted: string[] = []
-    for (const op of await store.listOperations(contract.runID)) {
-      if (op.state === "intent") {
-        aborted.push(op.opID)
-        await store.putOperation({ ...op, state: "aborted", at: now, detail: { reason: "process restarted before the operation committed" } })
-      }
-    }
-
     const leaseLive = contract.lease.expiresAt > now
     if (leaseLive) {
-      // Another controller may still own this run; never steal a live lease.
+      // Another controller may still own this run; never steal a live lease, and never mutate its
+      // operation records while it is alive.
       deps.log("skipping recovery: lease is still held", { runID: contract.runID, owner: contract.lease.owner })
       continue
+    }
+
+    // Only an expired lease is reconciled. Intent records are aborted in the plan, never replayed.
+    const aborted: string[] = []
+    for (const op of await store.listOperations(contract.runID)) {
+      if (op.state === "intent") aborted.push(op.opID)
     }
 
     const taken: GoalContract = {
       ...contract,
       lease: { owner: host.owner, epoch: contract.lease.epoch + 1, acquiredAt: now, expiresAt: now + leaseMs },
+      controlEpoch: contract.controlEpoch + 1,
     }
 
     if (aborted.length > 0) {
@@ -95,16 +95,16 @@ export async function planRecovery(deps: RecoveryDeps): Promise<readonly Recover
         message: `aborted ${aborted.length} in-flight operation(s) instead of replaying them`,
         data: { operations: aborted },
       }, now)
-      plans.push(
-        await finish(noted, now, {
-          autoResume: taken.autoResumeAfterRestart,
-          reason: "the process restarted while an operation was in flight",
-        }),
-      )
+      const plan = await finish(noted, now, {
+        autoResume: taken.autoResumeAfterRestart,
+        reason: "the process restarted while an operation was in flight",
+      })
+      plans.push({ ...plan, abortedOperations: aborted })
       continue
     }
 
-    plans.push(await finish(taken, now, { autoResume: taken.autoResumeAfterRestart, reason: "the server restarted while the run was active" }))
+    const plan = await finish(taken, now, { autoResume: taken.autoResumeAfterRestart, reason: "the server restarted while the run was active" })
+    plans.push(plan)
   }
 
   return plans

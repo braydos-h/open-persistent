@@ -29,10 +29,10 @@ of scope for a self-contained, no-paid-API repository and is listed in `LIMITATI
 
 | strategy | model requests | wall time (ms) | user prompts | verified |
 |---|---|---|---|---|
-| ordinary | 2 | 1667 | 1 | no |
-| native goal | 3 | 299 | 1 | no |
-| persistent | 3 | 336 | 1 | yes |
-| bounded Ralph loop | 2 | 69 | 1 | no |
+| ordinary | 2 | 1769 | 1 | no |
+| native goal | 3 | 337 | 1 | no |
+| persistent | 3 | 372 | 1 | yes |
+| bounded Ralph loop | 2 | 123 | 1 | no |
 
 Notes:
 
@@ -45,7 +45,23 @@ Notes:
 - The Ralph loop stopped after one prompt here because the mock wrote the file immediately; with a
   model that does not finish, the loop would spend one request per prompt with no verification.
 
-Reproduce:
+## Optional real-model benchmark (experimental)
+
+`benchmarks/real-model.mjs` is opt-in and makes no claims on its own. It compares ordinary execution,
+native Goal Mode, Persistent Mode and a bounded Ralph loop on one task with one *external*
+verification command (`test -f REAL_BENCH.txt && [ "$(cat REAL_BENCH.txt)" = done ]`).
+
+```bash
+REAL_MODEL=provider/model OPENCODE_BIN=/path/to/opencode npm run bench:real
+```
+
+Environment: `REAL_BENCH_REPEATS` (default 1), `REAL_BENCH_TIMEOUT_MS`, `REAL_BENCH_RALPH_TURNS`. It
+uses the user's OpenCode provider authentication and can cost money. It counts `session.step.ended`
+events per strategy, records wall time, and verifies the file outside the agent. No real-model result
+has been published from this repository; a self-contained run with an unavailable provider would be
+misleading, so the mock benchmark remains the reproducible default.
+
+## Reproduce
 
 ```bash
 OPENCODE_BIN=/path/to/opencode-2.5.x npm run bench

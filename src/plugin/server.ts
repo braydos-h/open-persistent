@@ -89,6 +89,8 @@ export function createPlugin(): Plugin.Plugin {
       const store = new RunStore(ctx.storage as never)
       const commands = new NodeCommandRunner(undefined, log)
       const fs = new NodeFileSystem()
+      const configuredLease = Number(process.env["OPENCODE_PERSISTENT_LEASE_MS"])
+      const leaseMs = Number.isFinite(configuredLease) && configuredLease >= 1_000 ? configuredLease : undefined
       const cleanups: Cleanup[] = []
       let rpc: { events: { emit: (...args: never[]) => Promise<void> } } | undefined
 
@@ -100,6 +102,7 @@ export function createPlugin(): Plugin.Plugin {
           clock,
           fs,
           commands,
+          ...(leaseMs === undefined ? {} : { leaseMs }),
           log,
           onChange: (contract) => {
             void rpc?.events
@@ -129,8 +132,8 @@ export function createPlugin(): Plugin.Plugin {
         log("this host does not expose the experimental.idle hook; Persistent Mode cannot continue runs autonomously", {
           error: messageOf(error),
         })
-        return () => {
-          void Promise.all(cleanups.map((cleanup) => Promise.resolve(cleanup())))
+        return async () => {
+          await Promise.all(cleanups.map((cleanup) => Promise.resolve(cleanup())))
         }
       }
 
@@ -343,15 +346,15 @@ export function createPlugin(): Plugin.Plugin {
 
       try {
         await controller.recover()
-        controller.startHeartbeat()
       } catch (error) {
         log("recovery failed; runs stay paused until the user resumes them", { error: messageOf(error) })
       }
+      controller.startHeartbeat()
 
       log(`loaded for ${ctx.location.directory} (OpenCode ${ctx.app.version})`)
 
-      return () => {
-        void Promise.all(cleanups.map((cleanup) => Promise.resolve(cleanup())))
+      return async () => {
+        await Promise.all(cleanups.map((cleanup) => Promise.resolve(cleanup())))
       }
     },
   }

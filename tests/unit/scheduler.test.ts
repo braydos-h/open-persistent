@@ -162,6 +162,46 @@ describe("rest scheduler", () => {
     expect(scheduler.armedCount("run")).toBe(0)
   })
 
+  it("does not run an external poller whose permission gate denies", async () => {
+    const h = harness({
+      authorize: async () => {
+        throw new Error("permission denied")
+      },
+    })
+    const errors: unknown[] = []
+    const scheduler = new RestScheduler({
+      clock: h.clock,
+      fs: h.fs,
+      commands: h.commands,
+      directory: "/workspace",
+      dedupWindowMs: 1_000,
+      defaultDebounceMs: 100,
+      maxBackoffMs: 10_000,
+      maxRestMs: 60_000,
+      externalTimeoutMs: 5_000,
+      authorize: async () => {
+        throw new Error("permission denied")
+      },
+      onWake: () => {},
+      onError: (error) => errors.push(error),
+    })
+    scheduler.arm("run", [
+      {
+        id: "e",
+        kind: "external",
+        command: "status",
+        intervalMs: 1_000,
+        nextAt: h.clock.now() + 1_000,
+        maxPolls: 5,
+        polls: 0,
+        reason: "status changed",
+      },
+    ])
+    h.clock.advance(1_000)
+    await vi.waitFor(() => expect(errors).toHaveLength(1))
+    expect(h.commands.calls).toHaveLength(0)
+  })
+
   it("computes the next wake and validates conditions", () => {
     const now = 1_000
     expect(
