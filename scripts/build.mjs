@@ -36,3 +36,18 @@ await build({
   outfile: "dist/rpc.js",
   external: ["node:*"],
 })
+
+// Host-independent core and the deterministic test harness are published entry points too.
+await build({
+  ...shared,
+  entryPoints: ["src/core/index.ts"],
+  outfile: "dist/core.js",
+  external: ["node:*"],
+})
+
+await build({
+  ...shared,
+  entryPoints: ["src/testing/index.ts"],
+  outfile: "dist/testing.js",
+  external: ["node:*"],
+})

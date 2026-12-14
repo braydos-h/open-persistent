@@ -85,6 +85,8 @@ export function validateCondition(condition: WaitCondition): string | undefined 
     case "interval":
       if (!(condition.everyMs > 0)) return "interval must be positive"
       if (!(condition.maxPolls > 0)) return "maxPolls must be positive"
+      if (!Number.isFinite(condition.nextAt)) return "interval needs a finite nextAt"
+      if (typeof condition.polls !== "number" || condition.polls < 0) return "interval polls must be a non-negative number"
       return undefined
     case "file":
       if (condition.path.trim() === "") return "file condition needs a path"
@@ -93,6 +95,8 @@ export function validateCondition(condition: WaitCondition): string | undefined 
     case "external":
       if (condition.command.trim() === "") return "external condition needs a command"
       if (!(condition.intervalMs > 0)) return "external interval must be positive"
+      if (!Number.isFinite(condition.nextAt)) return "external condition needs a finite nextAt"
+      if (!(condition.maxPolls > 0)) return "maxPolls must be positive"
       return undefined
     case "background":
     case "user":

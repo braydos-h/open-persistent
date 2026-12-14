@@ -26,11 +26,16 @@ guarantees, how they are enforced, and what remains out of scope.
 8. **RPC validation.** Every RPC method has a JSON schema with `additionalProperties: false` where
    applicable; handlers validate that the target session exists and belongs to the same project as
    the plugin instance, preventing cross-session or cross-project state access.
-9. **Cancellation is final for the run.** Cancel disarms every timer and watcher, interrupts the
+9. **Cancellation is final for the run.** Cancel bumps the control fence, disarms every timer and
+   watcher, retracts a queued admission when the host supports inbox cancellation, interrupts the
    session and refuses all later wake events. Only an explicit user resume/edit can re-open it.
-10. **Single controller.** A lease (owner + epoch + expiry) and process-wide admission lock make it
-    impossible for two controllers in one server process to admit for the same run; a live lease is
-    never stolen by a restarted process.
+10. **Single controller.** A lease (owner + epoch + expiry), a per-run boundary lock, a control epoch
+    and a fenced admission record make it impossible for two controllers in one server process to
+    admit for the same run; a live lease is never stolen by a restarted process. Across processes the
+    durable lease and guarded write detect the loser; there is no distributed lock.
+11. **External pollers are permission-gated.** User-authored `external` wait commands go through
+    `host.assertPermission({action:"shell"})` before spawning, exactly like verification checks, and
+    file wake paths are confined to the run directory.
 
 ## Threat model
 

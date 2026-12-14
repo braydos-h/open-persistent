@@ -62,12 +62,17 @@ export class FakeHost implements HostPort {
   readonly interrupts: { sessionID: string; resume: boolean }[] = []
   readonly compactions: string[] = []
 
-  workspaceState: WorkspaceState = { changedFiles: [], fingerprint: "ws-0", vcs: "git" }
+  workspaceState: WorkspaceState = { changedFiles: [], fingerprint: "ws-0", vcs: "git", fingerprintKind: "content" }
   nativeGoalState: NativeGoalState | undefined
   permissionBehaviour: "allow" | "deny" | "throw" = "allow"
   /** Reviewer replies, consumed in order. A function receives the prompt. */
   reviewer: (prompt: string) => string | GenerateResult = () => '{"decision":"CONTINUE","reason":"keep going"}'
   generateError?: Error
+  /** Test hooks: deterministic barriers, never sleeps. */
+  beforeAdmit?: () => Promise<void>
+  beforeGenerate?: () => Promise<void>
+  afterAdmit?: (inboxID: string | undefined) => Promise<void>
+  cancelledAdmissions: string[] = []
 
   private nextInbox = 1
   private nextMessage = 1
@@ -132,11 +137,24 @@ export class FakeHost implements HostPort {
   async sessionInfo(sessionID: string): Promise<SessionInfo | undefined> {
     const session = this.sessions.get(sessionID)
     if (!session) return undefined
+    const tokens = session.messages.reduce(
+      (sum, message) => ({
+        input: sum.input + (message.tokens?.input ?? 0),
+        output: sum.output + (message.tokens?.output ?? 0),
+        reasoning: sum.reasoning + (message.tokens?.reasoning ?? 0),
+        cacheRead: sum.cacheRead + (message.tokens?.cacheRead ?? 0),
+        cacheWrite: sum.cacheWrite + (message.tokens?.cacheWrite ?? 0),
+      }),
+      { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    )
+    const costUsd = session.messages.reduce((sum, message) => sum + (message.costUsd ?? 0), 0)
     return {
       id: session.id,
       ...(session.parentID ? { parentID: session.parentID } : {}),
       directory: this.directory,
       ...(session.archived === undefined ? {} : { archived: session.archived }),
+      tokens,
+      costUsd,
     }
   }
 
@@ -171,10 +189,26 @@ export class FakeHost implements HostPort {
   }
 
   async admit(input: AdmitInput): Promise<{ inboxID?: string }> {
-    this.admitted.push(input)
+    await this.beforeAdmit?.()
+    // A deterministic id makes a crash-retry idempotent, exactly like the real inbox.
+    if (input.id && this.admitted.some((item) => item.id === input.id)) {
+      const existing = this.admitted.find((item) => item.id === input.id)!
+      return existing.metadata?.["inboxID"] ? { inboxID: String(existing.metadata["inboxID"]) } : {}
+    }
+    const inboxID = `ibx_${this.nextInbox++}`
+    this.admitted.push({ ...input, metadata: { ...input.metadata, inboxID } })
     const session = this.sessions.get(input.sessionID)
     if (session) session.pendingInput += 1
-    return { inboxID: `ibx_${this.nextInbox++}` }
+    await this.afterAdmit?.(inboxID)
+    return { inboxID }
+  }
+
+  async cancelAdmission(_sessionID: string, inboxID: string): Promise<void> {
+    this.cancelledAdmissions.push(inboxID)
+    for (const session of this.sessions.values()) {
+      const admitted = this.admitted.filter((item) => item.metadata?.["inboxID"] === inboxID)
+      if (admitted.length > 0) session.pendingInput = Math.max(0, session.pendingInput - admitted.length)
+    }
   }
 
   async interrupt(sessionID: string, resume: boolean): Promise<void> {
@@ -198,6 +232,7 @@ export class FakeHost implements HostPort {
   }
 
   async generateInSession(_sessionID: string, prompt: string): Promise<GenerateResult> {
+    await this.beforeGenerate?.()
     this.generateCalls.push({ kind: "session", prompt })
     if (this.generateError) throw this.generateError
     const reply = this.reviewer(prompt)
@@ -205,6 +240,7 @@ export class FakeHost implements HostPort {
   }
 
   async generateStateless(input: { model: { providerID: string; modelID: string }; system?: string; prompt: string }): Promise<GenerateResult> {
+    await this.beforeGenerate?.()
     this.generateCalls.push({ kind: "stateless", prompt: input.prompt })
     if (this.generateError) throw this.generateError
     const reply = this.reviewer(input.prompt)

@@ -12,11 +12,11 @@ Living document. Status as of 2026-12-13.
 | 3 | Verification (deterministic checks + reviewer) | **done** |
 | 4 | Scheduling (resting, wake conditions, dedup/backoff) | **done** |
 | 5 | OpenCode adapter + plugin server part + RPC + `/persistent` command | **done** |
-| 6 | Unit + recovery tests (fake adapter, controllable clock) | **done** — 136 tests |
-| 7 | Integration tests against pinned real OpenCode + fake model provider | **done** — OpenCode 2.5.1, 5 scenarios |
-| 8 | TUI status component | **done** (composer status line, slash command, Alt+P/S/C) |
+| 6 | Unit + recovery tests (fake adapter, controllable clock) | **done** — 161 tests in 16 files (adversarial concurrency included) |
+| 7 | Integration tests against pinned real OpenCode + fake model provider | **done** — OpenCode 2.5.1 and 2.4.5, 11 scenarios |
+| 8 | TUI status component | **done** (composer status line, slash command, Alt+P/S/C; unit-tested only) |
 | 9 | Docs (RESEARCH/ARCHITECTURE/COMPATIBILITY/SECURITY/LIMITATIONS/DEMO/BENCHMARKS), README, examples, CI | **done** |
-| 10 | Benchmarks | **done** — mechanism benchmark, `docs/BENCHMARKS.md` |
+| 10 | Benchmarks | **done** — mechanism benchmark; optional real-model benchmark (`bench:real`) |
 
 ## Acceptance criteria
 
@@ -46,10 +46,11 @@ Living document. Status as of 2026-12-13.
 ## Known gaps (tracked in docs/LIMITATIONS.md)
 
 - No Desktop GUI part (experimental API).
-- TUI status is a composer line, not a pinned panel with a live elapsed ticker.
-- Benchmark uses a mock model; no real-model task-completion study.
-- Only 2.5.1 is integration-tested end to end; 2.4.x is API-verified, 2.6.x is allowed but untested.
+- TUI status is a composer line, not a pinned panel with a live elapsed ticker; not integration-tested.
+- Benchmark defaults to a mock model; the real-model benchmark is opt-in and unpublished.
+- 2.4.5 and 2.5.1 are integration-tested; 2.6.x is allowed by the gate but untested.
 - No Windows integration run.
+- No distributed lock across server processes; durable lease + guarded write only.
 
 ## Decisions
 

@@ -18,6 +18,7 @@ jobs:
       - run: npm run typecheck
       - run: npm run test
       - run: npm run build
+      - run: npm run verify:package
 
   integration:
     runs-on: ubuntu-latest

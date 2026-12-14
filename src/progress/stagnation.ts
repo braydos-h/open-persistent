@@ -160,7 +160,11 @@ export function detectStagnation(
   const stalled = reasons.length > 0
   let strategy: StagnationReport["strategy"] = "none"
   if (stalled) {
-    if (strategyAttempts < Math.max(1, options.maxStrategyAttempts)) strategy = "alternative"
+    const exhausted =
+      options.maxStalledIterations > 0 &&
+      (next.noToolRounds >= options.maxStalledIterations || next.noChangeRounds >= options.maxStalledIterations)
+    if (exhausted) strategy = "pause"
+    else if (strategyAttempts < Math.max(1, options.maxStrategyAttempts)) strategy = "alternative"
     else if (strategyAttempts < Math.max(1, options.maxStrategyAttempts) + 1) strategy = "reassess"
     else strategy = "pause"
   }

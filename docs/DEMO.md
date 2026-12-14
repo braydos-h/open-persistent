@@ -7,13 +7,13 @@ reviewer.
 ## Prerequisites
 
 - Node 20+
-- A real OpenCode **2.5.x** binary. The verified run used the official `v2.5.1` Linux x64 release:
+- A real OpenCode **2.5.x** binary. The verified run used the official `v2.5.1` Linux x64 release.
+  The npm CLI package also works:
 
   ```bash
-  curl -fsSL -o opencode.tar.gz \
-    https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz
-  tar xzf opencode.tar.gz -C /tmp/opencode
-  /tmp/opencode/opencode --version   # opencode v2.5.1
+  mkdir -p /tmp/opencode-2.5.1 && cd /tmp/opencode-2.5.1
+  npm install @opencode/cli@2.5.1
+  ./node_modules/@opencode/cli-linux-x64/bin/opencode --version   # opencode v2.5.1
   ```
 
 - `npm install && npm run build` in this repository.
@@ -21,67 +21,49 @@ reviewer.
 ## One command
 
 ```bash
-OPENCODE_BIN=/tmp/opencode/opencode npm run test:e2e
+OPENCODE_BIN=/tmp/opencode-2.5.1/node_modules/@opencode/cli-linux-x64/bin/opencode npm run test:e2e
 ```
 
 What the harness does:
 
 1. Starts the mock provider on a random loopback port.
 2. Creates a temporary project with `opencode.json` (mock provider, permissive permissions for the
-   test), a git-less workspace, and the built plugin installed under
+   test), a workspace without VCS metadata, and the built plugin installed under
    `.opencode/plugins/opencode-persistent`.
-3. Starts `opencode serve` with a known password.
+3. Starts `opencode serve` with a known password and a 3 s lease for the restart scenario.
 4. Drives everything through the public HTTP API and the plugin RPC.
 
 ## Scenarios and observed results (OpenCode 2.5.1, 2026-12-13)
 
-```json
-{
-  "completion": {
-    "state": "COMPLETED",
-    "iteration": 0,
-    "stop": "completed",
-    "checks": ["check1: pass (exit 0)"],
-    "modelCalls": 2,
-    "reviewerCalls": 1
-  },
-  "resting": {
-    "stateWhileResting": "RESTING",
-    "modelCallsWhileResting": 0,
-    "stateAfterWake": "RUNNING",
-    "modelCallsAfterWake": 1
-  },
-  "control": {
-    "paused": "PAUSED",
-    "callsWhilePaused": 0,
-    "cancelled": "CANCELLED",
-    "stop": "cancelled",
-    "callsAfterCancel": 0
-  },
-  "nativeGoal": {
-    "paused": "PAUSED",
-    "stop": "native_goal_conflict",
-    "refusedSecondStart": true
-  },
-  "withoutPlugin": {
-    "messages": 4,
-    "wroteFile": true
-  },
-  "pluginLoaded": true
-}
-```
+| Scenario | Observed result |
+|---|---|
+| Autonomous completion, check-gated | `COMPLETED`; `check1: pass (exit 0)`; reviewerCalls 1 |
+| Multi-iteration execution | `COMPLETED` after 2 continuations; `STEP3.txt` present |
+| Context compaction mid-run | `COMPLETED`; objective survived compaction |
+| Resting | `RESTING` with **0** model calls; file wake → `RUNNING` with 1 request |
+| Pause / resume / cancel | `PAUSED` with 0 calls; resume admits 1; `CANCELLED` with 0 after |
+| Native goal conflict | persistent run `PAUSED` (`native_goal_conflict`); second start refused |
+| Failed verification | `PAUSED` (stagnation) or `FAILED`; check `fail`; **0 reviewer calls** |
+| Provider failure | run stops (`PAUSED`/`FAILED`); never `COMPLETED` |
+| Permission denial | check `denied`; run never `COMPLETED`; 0 reviewer calls |
+| Process kill + restart | same durable run `COMPLETED` after a fresh server resumed it |
+| Plugin disabled | ordinary session completes and writes its file |
 
 Interpretation:
 
-- **Completion**: the worker created the file, the host ran `test -f COMPLETED.txt` through the
-  permission system, it passed, the reviewer returned a structured verdict with evidence, and the
-  run completed. No user follow-up was needed after the first command.
-- **Resting**: the run started in `RESTING`, made **zero** model requests for two seconds, then a
-  file creation woke it and exactly one new request was made.
+- **Completion**: the worker created the file, the host ran the check through the permission system,
+  it passed, the reviewer returned a structured verdict with evidence, and the run completed. No user
+  follow-up was needed after the first command.
+- **Multi-iteration**: the mock writes one step file per turn and stops, so the boundary has to
+  continue twice before the required `STEP3.txt` exists.
+- **Resting**: the run started in `RESTING`, made no model requests, then a file creation woke it and
+  exactly one new request was made.
 - **Control**: pausing produced no requests while paused; resuming admitted one; cancelling froze
   the run (no requests afterwards).
 - **Native goal**: starting a native `/goal` on the same session paused the persistent run with
   `native_goal_conflict`, and a second start was refused. One controller per session holds.
+- **Recovery**: the server was killed mid-run, the lease expired, a new server adopted the same run,
+  and auto-resume admitted a fresh "re-check the state" continuation. The write was not replayed.
 - **Without the plugin**: an ordinary session on a project without the plugin still completed its
   turn and wrote its file.
 
@@ -92,41 +74,48 @@ npm test
 ```
 
 ```text
-Test Files  13 passed (13)
-     Tests  136 passed (136)
+Test Files  16 passed (16)
+     Tests  161 passed (161)
 ```
 
 ## Integration suite
 
 ```bash
-OPENCODE_BIN=/tmp/opencode/opencode npm run test:integration
+OPENCODE_BIN=/tmp/opencode-2.5.1/.../opencode npm run test:integration
 ```
 
 ```text
-✓ tests/integration/persistent.integration.test.ts (1 test) 11.2s
+✓ tests/integration/persistent.integration.test.ts (1 test) ~26 s
 ```
 
 The integration test refuses to run against a version outside the pinned 2.5.x/2.6.x range, so an
-accidental host upgrade fails loudly instead of silently claiming compatibility.
+accidental host upgrade fails loudly instead of silently claiming compatibility. The harness also
+runs with a plugin-disabled project and a shell-permission-denied project.
 
 ## Benchmark
 
 ```bash
-OPENCODE_BIN=/tmp/opencode/opencode npm run bench
+OPENCODE_BIN=/path/to/opencode npm run bench
 ```
 
 Observed mechanism metrics on the mock provider (one run, not a performance claim):
 
 | strategy | model requests | wall time (ms) | user prompts | verified |
 |---|---|---|---|---|
-| ordinary | 2 | 1667 | 1 | no |
-| native goal | 3 | 299 | 1 | no |
-| persistent | 3 | 336 | 1 | yes |
-| bounded Ralph loop | 2 | 69 | 1 | no |
+| ordinary | 2 | 1769 | 1 | no |
+| native goal | 3 | 337 | 1 | no |
+| persistent | 3 | 372 | 1 | yes |
+| bounded Ralph loop | 2 | 123 | 1 | no |
 
 Persistent Mode spent one extra request (the reviewer) and is the only strategy whose completion
 was established by the host. Wall times reflect the mock's fixed answers, not model latency. See
 `docs/BENCHMARKS.md` for methodology and caveats.
+
+The optional real-model benchmark is not run here and has no published results:
+
+```bash
+REAL_MODEL=provider/model OPENCODE_BIN=/path/to/opencode npm run bench:real
+```
 
 ## Manual demonstration in a real session
 

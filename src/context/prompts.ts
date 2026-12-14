@@ -162,7 +162,8 @@ export function objectiveVisible(messages: readonly unknown[], block: string): b
   return false
 }
 
-export function wakePrompt(contract: GoalContract, reason: string, detail?: string): string {  const parts: string[] = []
+export function wakePrompt(contract: GoalContract, reason: string, detail?: string): string {
+  const parts: string[] = []
   parts.push(`Persistent run ${contract.runID} woke from rest: ${escape(reason)}`)
   if (detail) parts.push(`Event detail: ${escape(boundText(redact(detail), 1_500))}`)
   parts.push("")

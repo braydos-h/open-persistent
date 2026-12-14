@@ -44,6 +44,7 @@ export function interpret(event: HostEvent): EventEffects {
           cacheWrite: usage.cacheWrite,
           ...(usage.costUsd === undefined ? {} : { costUsd: usage.costUsd }),
           modelCalls: 1,
+          source: "step",
         },
         files: event.files,
       }
@@ -58,6 +59,7 @@ export function interpret(event: HostEvent): EventEffects {
           cacheRead: usage.cacheRead,
           cacheWrite: usage.cacheWrite,
           ...(usage.costUsd === undefined ? {} : { costUsd: usage.costUsd }),
+          source: usage.source,
         },
       }
     }

@@ -104,6 +104,25 @@ describe("stagnation detection", () => {
     expect(report.reasons.join(" ")).toMatch(/same recommendation/)
   })
 
+  it("enforces the maxStalledIterations budget even before strategy attempts run out", () => {
+    const round = evidence({
+      toolOutcomes: [{ tool: "edit", ok: true, signature: "edit:a" }],
+      changedFiles: [],
+    })
+    let record = EMPTY_PROGRESS
+    let report = detectStagnation(record, { ...round, changedFiles: [] }, 0, {
+      maxStalledIterations: 2,
+      maxStrategyAttempts: 5,
+    })
+    record = report.next
+    expect(report.strategy).toBe("alternative")
+    report = detectStagnation(record, { ...round, changedFiles: [] }, 0, {
+      maxStalledIterations: 2,
+      maxStrategyAttempts: 5,
+    })
+    expect(report.strategy).toBe("pause")
+  })
+
   it("produces stable fingerprints and hashes", () => {
     const a = fingerprintEvidence(evidence({ changedFiles: ["b", "a"] }))
     const b = fingerprintEvidence(evidence({ changedFiles: ["a", "b"] }))

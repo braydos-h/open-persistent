@@ -27,6 +27,8 @@ export interface SchedulerOptions {
   readonly maxRestMs: number
   /** How long an external poll command may run. */
   readonly externalTimeoutMs: number
+  /** Permission gate for user-authored external poll commands. */
+  readonly authorize?: (runID: string, command: string) => Promise<void>
   readonly onWake: (event: WakeEvent) => void | Promise<void>
   readonly onError?: (error: unknown, context: { runID: string; conditionID: string }) => void
 }
@@ -50,6 +52,7 @@ export class RestScheduler {
   private readonly runs = new Map<string, Map<string, Armed>>()
   private readonly recent = new Map<string, number>()
   private readonly restStarted = new Map<string, number>()
+  private readonly expiries = new Map<string, TimerHandle>()
 
   constructor(private readonly options: SchedulerOptions) {}
 
@@ -70,7 +73,9 @@ export class RestScheduler {
       armed.set(condition.id, entry)
       this.armCondition(runID, entry)
     }
-    // Maximum rest duration, independent of the individual conditions.
+    // Maximum rest duration, independent of the individual conditions. It is owned by the run, not
+    // by an arbitrary condition, so invalid conditions or a consumed first condition cannot remove
+    // the only bound on a rest.
     const expiry = this.options.clock.setTimeout(() => {
       void this.emit({
         runID,
@@ -82,12 +87,14 @@ export class RestScheduler {
         at: this.options.clock.now(),
       })
     }, this.options.maxRestMs)
-    const first = armed.values().next().value as Armed | undefined
-    first?.timers.push(expiry)
+    this.expiries.set(runID, expiry)
   }
 
   /** Cancel every timer and watcher for a run. Safe to call when nothing is armed. */
   disarm(runID: string): void {
+    const expiry = this.expiries.get(runID)
+    if (expiry) this.options.clock.clearTimeout(expiry)
+    this.expiries.delete(runID)
     const armed = this.runs.get(runID)
     if (!armed) return
     for (const entry of armed.values()) {
@@ -119,6 +126,7 @@ export class RestScheduler {
     if (!entry) return
     for (const timer of entry.timers) this.options.clock.clearTimeout(timer)
     for (const watcher of entry.watchers) watcher.close()
+    if (entry.debounce) this.options.clock.clearTimeout(entry.debounce)
     entry.timers.length = 0
     entry.watchers.length = 0
     const next: Armed = { condition, timers: entry.timers, watchers: entry.watchers, pendingDetail: "" }
@@ -173,6 +181,13 @@ export class RestScheduler {
       case "file": {
         const debounceMs = condition.debounceMs || this.options.defaultDebounceMs
         const path = this.absolute(condition.path)
+        if (!this.withinDirectory(path)) {
+          this.options.onError?.(new Error(`file condition escapes the run directory: ${condition.path}`), {
+            runID,
+            conditionID: condition.id,
+          })
+          return
+        }
         const handle = this.options.fs.watch(
           path,
           { recursive: condition.recursive },
@@ -218,6 +233,14 @@ export class RestScheduler {
     const runner = this.options.commands
     if (!runner) {
       this.options.onError?.(new Error("external wait conditions need a command runner"), { runID, conditionID: condition.id })
+      return
+    }
+    try {
+      // External pollers are user-authored commands, but they still go through the host's permission
+      // system before anything is spawned. A denial stops the poller; it is never retried unapproved.
+      await this.options.authorize?.(runID, condition.command)
+    } catch (error) {
+      this.options.onError?.(error, { runID, conditionID: condition.id })
       return
     }
     let fingerprint: string
@@ -309,6 +332,21 @@ export class RestScheduler {
     if (path.startsWith("/")) return path
     const base = this.options.directory.endsWith("/") ? this.options.directory.slice(0, -1) : this.options.directory
     return `${base}/${path}`
+  }
+
+  private withinDirectory(path: string): boolean {
+    const base = this.options.directory.endsWith("/") ? this.options.directory.slice(0, -1) : this.options.directory
+    const normalised = path.split("/").reduce<string[]>((parts, segment) => {
+      if (segment === "" || segment === ".") return parts
+      if (segment === "..") {
+        parts.pop()
+        return parts
+      }
+      parts.push(segment)
+      return parts
+    }, [])
+    const resolved = `/${normalised.join("/")}`
+    return resolved === base || resolved.startsWith(`${base}/`)
   }
 }
 

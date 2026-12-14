@@ -39,12 +39,9 @@ export const DEFAULT_BUDGETS: BudgetConfig = {
 
 export const DEFAULT_VERIFICATION: VerificationConfig = {
   enabled: true,
-  reviewerModel: "inherit",
-  reviewerRetries: 2,
   checks: "auto",
   runEveryBoundary: false,
   timeoutMs: 600_000,
-  reviewerOnlyWhenChecksDecide: true,
 }
 
 export const EMPTY_USAGE: UsageSnapshot = {
@@ -126,7 +123,6 @@ export function createContract(input: CreateContractInput): GoalContract {
   const verification: VerificationConfig = {
     ...DEFAULT_VERIFICATION,
     ...(input.checks === undefined ? {} : { checks: input.checks }),
-    ...(input.reviewerModel === undefined ? {} : { reviewerModel: input.reviewerModel }),
   }
 
   const revision: ObjectiveRevision = { revision: 1, text: objective, at: now, by: "user" }
@@ -175,6 +171,7 @@ export function createContract(input: CreateContractInput): GoalContract {
       acquiredAt: now,
       expiresAt: now + input.leaseMs,
     },
+    controlEpoch: 0,
     deniedCommands: [],
     autoResumeAfterRestart: input.autoResumeAfterRestart ?? false,
     createdAt: now,
@@ -203,7 +200,7 @@ export function reviseObjective(
       data: { revision, by },
     },
   ].slice(-MAX_HISTORY_ENTRIES)
-  const { verdict: _dropped, ...rest } = contract
+  const { verdict: _dropped, checkpoint: _checkpoint, admission: _admission, ...rest } = contract
   return {
     ...rest,
     objective: {
@@ -212,7 +209,17 @@ export function reviseObjective(
       revision,
       revisions: [...contract.objective.revisions, entry].slice(-20),
     },
-    // A stale verdict must never gate a new objective revision.
+    // A stale verdict, checkpoint or admission must never gate or survive a new objective.
+    criteria: contract.criteria.map(({ evidence: _evidence, verifiedFingerprint: _fingerprint, ...item }) => ({
+      ...item,
+      status: "unknown" as const,
+      updatedAt: now,
+    })),
+    progress: EMPTY_PROGRESS,
+    consecutiveFailures: 0,
+    stalledIterations: 0,
+    strategyAttempts: 0,
+    controlEpoch: contract.controlEpoch + 1,
     history,
     updatedAt: now,
   }
@@ -261,11 +268,22 @@ export function setCriterionStatus(
   status: Criterion["status"],
   evidence: string | undefined,
   now: number,
+  workspaceFingerprint?: string,
 ): GoalContract {
   return {
     ...contract,
     criteria: contract.criteria.map((item) =>
-      item.id === id ? { ...item, status, ...(evidence ? { evidence } : {}), updatedAt: now } : item,
+      item.id === id
+        ? {
+            ...item,
+            status,
+            ...(evidence ? { evidence } : {}),
+            ...(status === "met" && workspaceFingerprint
+              ? { verifiedFingerprint: workspaceFingerprint }
+              : {}),
+            updatedAt: now,
+          }
+        : item,
     ),
     updatedAt: now,
   }
@@ -298,6 +316,67 @@ export function withStop(contract: GoalContract, reason: StopReason): GoalContra
   }
 }
 
+/** Clear a stale stop reason when a run is explicitly re-opened by the user. */
+export function clearStop(contract: GoalContract): GoalContract {
+  if (!contract.stopReason) return contract
+  const { stopReason: _stop, ...rest } = contract
+  return rest
+}
+
+/** Bump the control fence and mark any queued admission as retracted. */
+export function bumpControl(contract: GoalContract, now: number): GoalContract {
+  return {
+    ...contract,
+    controlEpoch: contract.controlEpoch + 1,
+    ...(contract.admission
+      ? { admission: { ...contract.admission, status: "retracted" as const, at: now } }
+      : {}),
+    updatedAt: now,
+  }
+}
+
+/** Record the outcome of an admission attempt without changing its fence. */
+export function setAdmission(
+  contract: GoalContract,
+  admission: GoalContract["admission"],
+): GoalContract {
+  return admission ? { ...contract, admission } : contract
+}
+
+/**
+ * A `met` criterion is only valid for the workspace content it was observed against. When the
+ * fingerprint changed, the cached result is invalidated instead of being allowed to gate completion.
+ */
+export function invalidateStaleCriteria(
+  contract: GoalContract,
+  workspaceFingerprint: string,
+  contentAware: boolean,
+  now: number,
+): GoalContract {
+  if (!contentAware) {
+    // Without a content-aware fingerprint we cannot reuse prior evidence at all.
+    if (!contract.criteria.some((item) => item.required && item.status === "met")) return contract
+    return {
+      ...contract,
+      criteria: contract.criteria.map((item) =>
+        item.required && item.status === "met"
+          ? { ...item, status: "unknown" as const, updatedAt: now }
+          : item,
+      ),
+    }
+  }
+  let changed = false
+  const criteria = contract.criteria.map((item) => {
+    if (!item.required || item.status !== "met") return item
+    if (item.verifiedFingerprint === undefined || item.verifiedFingerprint !== workspaceFingerprint) {
+      changed = true
+      return { ...item, status: "unknown" as const, updatedAt: now }
+    }
+    return item
+  })
+  return changed ? { ...contract, criteria } : contract
+}
+
 export function transition(
   contract: GoalContract,
   to: GoalContract["state"],
@@ -328,9 +407,12 @@ export function verdictIsStale(
   verdict: ReviewerVerdict | undefined,
   contract: GoalContract,
   workspaceFingerprint: string,
+  contentAware = true,
 ): boolean {
   if (!verdict) return true
   if (verdict.objectiveRevision !== contract.objective.revision) return true
+  // Without a content-aware fingerprint no cached verdict is trustworthy.
+  if (!contentAware) return true
   if (verdict.workspaceFingerprint !== workspaceFingerprint) return true
   return false
 }

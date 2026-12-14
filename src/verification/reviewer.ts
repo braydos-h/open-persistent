@@ -17,7 +17,17 @@ export interface ReviewerOutcome {
   readonly verdict?: ReviewerVerdict
   readonly error?: string
   readonly attempts: number
-  readonly usage: { tokens: number; costUsd?: number; known: boolean }
+  readonly usage: {
+    readonly input: number
+    readonly output: number
+    readonly reasoning: number
+    readonly cacheRead: number
+    readonly cacheWrite: number
+    /** `true` only when every attempt reported tokens and cost. */
+    readonly known: boolean
+    readonly tokensKnown: boolean
+    readonly costUsd?: number
+  }
 }
 
 /**
@@ -111,9 +121,14 @@ export async function requestVerdict(host: HostPort, request: ReviewerRequest): 
   const { contract } = request
   const prompt = reviewerPrompt(contract, request.evidence, request.checks)
   const maxAttempts = Math.max(1, contract.reviewer.retries + 1)
-  let tokens = 0
+  let input = 0
+  let output = 0
+  let reasoning = 0
+  let cacheRead = 0
+  let cacheWrite = 0
   let costUsd = 0
   let costKnown = true
+  let tokensKnown = true
   let lastError = "no attempt was made"
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -128,11 +143,23 @@ export async function requestVerdict(host: HostPort, request: ReviewerRequest): 
               prompt: boundText(prompt, 40_000),
             })
       text = result.text
-      if (result.tokens) tokens += result.tokens.input + result.tokens.output + result.tokens.reasoning
+      if (result.tokens) {
+        input += result.tokens.input
+        output += result.tokens.output
+        reasoning += result.tokens.reasoning
+        cacheRead += result.tokens.cacheRead
+        cacheWrite += result.tokens.cacheWrite
+      } else {
+        // The stateless generate API returns text only in this host version. The call still
+        // happened, so the token count is unknown rather than zero.
+        tokensKnown = false
+      }
       if (result.costUsd === undefined) costKnown = false
       else costUsd += result.costUsd
     } catch (error) {
       lastError = error instanceof Error ? error.message : String(error)
+      tokensKnown = false
+      costKnown = false
       continue
     }
 
@@ -149,7 +176,16 @@ export async function requestVerdict(host: HostPort, request: ReviewerRequest): 
 
     return {
       attempts: attempt,
-      usage: { tokens, costUsd, known: costKnown },
+      usage: {
+        input,
+        output,
+        reasoning,
+        cacheRead,
+        cacheWrite,
+        known: tokensKnown && costKnown,
+        tokensKnown,
+        ...(costKnown ? { costUsd } : {}),
+      },
       verdict: {
         decision: parsed.decision,
         reason: parsed.reason,
@@ -164,5 +200,18 @@ export async function requestVerdict(host: HostPort, request: ReviewerRequest): 
     }
   }
 
-  return { attempts: maxAttempts, error: lastError, usage: { tokens, costUsd, known: costKnown } }
+  return {
+    attempts: maxAttempts,
+    error: lastError,
+    usage: {
+      input,
+      output,
+      reasoning,
+      cacheRead,
+      cacheWrite,
+      known: tokensKnown && costKnown,
+      tokensKnown,
+      ...(costKnown ? { costUsd } : {}),
+    },
+  }
 }

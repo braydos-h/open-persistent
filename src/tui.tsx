@@ -97,7 +97,6 @@ export function createTuiPlugin(): Plugin.Definition {
         render: ({ sessionID }) => {
           const run = () => runs()[sessionID]
           if (!run()?.state) return <box height={0} />
-          void refresh(sessionID)
           const contract = run() as RunSummary
           const state = String(contract.state)
           const terminal = state === "COMPLETED" || state === "CANCELLED"
