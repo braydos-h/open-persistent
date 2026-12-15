@@ -90,7 +90,7 @@ try {
     await persistentCommand(client, session.id, `Create BENCH.txt with the word done. --check "${fileCheckCommand("BENCH.txt")}" --max-iterations 10`)
     const run = await waitFor(async () => {
       const state = await runState(client, session.id)
-      return state && state.state !== "RUNNING" ? state : undefined
+      return state && state.state !== "EXECUTING" ? state : undefined
     }, 90_000)
     return {
       modelRequests: provider.count - before,

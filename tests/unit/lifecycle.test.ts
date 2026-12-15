@@ -49,7 +49,7 @@ describe("persistent lifecycle", () => {
     const outcome = await h.turn("ses_1", { ...work(), text: "All done, the task is complete." })
     expect(outcome.action).toBe("admitted")
     const contract = await h.controller.status("ses_1")
-    expect(contract?.state).toBe("RUNNING")
+    expect(contract?.state).toBe("EXECUTING")
     // The deterministic check decided the outcome, so no reviewer call was spent.
     expect(h.host.generateCalls).toHaveLength(0)
     // The failing check is reported back to the model.
@@ -67,7 +67,7 @@ describe("persistent lifecycle", () => {
     const entries = h.host.instructionEntries.get("ses_1")
     const entry = entries?.get("persistent-goal")
     expect(entry).toBeDefined()
-    expect(entry).toMatch(/state: RUNNING/)
+    expect(entry).toMatch(/state: EXECUTING/)
     expect(entry).toMatch(/objective_revision: 1/)
     // It stays small: the objective itself is not duplicated into the entry.
     expect(entry!.length).toBeLessThan(6_500)
@@ -152,7 +152,7 @@ describe("persistent lifecycle", () => {
 
     expect(h.host.admitted).toHaveLength(1)
     expect(h.host.admitted[0]?.text).toMatch(/woke from rest/)
-    expect((await h.controller.status("ses_1"))?.state).toBe("RUNNING")
+    expect((await h.controller.status("ses_1"))?.state).toBe("EXECUTING")
     expect(started.ok).toBe(true)
     await h.dispose()
   })
@@ -209,7 +209,7 @@ describe("persistent lifecycle", () => {
     // A new process reads the same durable storage.
     const restarted = createHarness({ host: h.host, store: h.store, clock: h.clock, fs: h.fs, commands: h.commands })
     const contract = await restarted.controller.status("ses_1")
-    expect(contract?.state).toBe("RUNNING")
+    expect(contract?.state).toBe("EXECUTING")
     expect(contract?.iteration).toBe(1)
     const checkpoints = await restarted.store.listCheckpoints(contract!.runID)
     expect(checkpoints.length).toBeGreaterThan(0)
@@ -271,7 +271,8 @@ describe("persistent lifecycle", () => {
     await h.controller.start("ses_1", { objective: "Long task", checks: [], budgets: { maxConsecutiveFailures: 2 } })
 
     await h.controller.handleEvent({ type: "execution.failed", sessionID: "ses_1", error: "429 rate limited" })
-    expect((await h.controller.status("ses_1"))?.state).toBe("RUNNING")
+    // A transient provider failure enters a bounded retry backoff instead of failing immediately.
+    expect((await h.controller.status("ses_1"))?.state).toBe("RETRYING")
     await h.controller.handleEvent({ type: "execution.failed", sessionID: "ses_1", error: "429 rate limited" })
 
     const contract = await h.controller.status("ses_1")
@@ -290,12 +291,12 @@ describe("persistent lifecycle", () => {
     expect((await h.turn("ses_1", work())).action).toBe("admitted")
     const third = await h.turn("ses_1", work())
     expect(third.action).toBe("budget")
-    expect((await h.controller.status("ses_1"))?.state).toBe("BUDGET_EXHAUSTED")
+    expect((await h.controller.status("ses_1"))?.state).toBe("PAUSED")
 
     // Extending the budget is a user action and re-opens the run.
     const extended = await h.controller.budget("ses_1", { maxIterations: 5 })
     expect(extended.ok).toBe(true)
-    expect(extended.contract?.state).toBe("RUNNING")
+    expect(extended.contract?.state).toBe("EXECUTING")
     await h.dispose()
   })
 
@@ -436,7 +437,7 @@ describe("persistent lifecycle", () => {
     expect(edited.ok).toBe(true)
     expect(edited.contract?.objective.revision).toBe(2)
     expect(edited.contract?.verdict).toBeUndefined()
-    expect(edited.contract?.state).toBe("RUNNING")
+    expect(edited.contract?.state).toBe("EXECUTING")
 
     const next = await h.turn("ses_1", work())
     expect(next.action).toBe("admitted")
@@ -514,7 +515,7 @@ describe("persistent lifecycle", () => {
     expect(h.host.admitted.length).toBe(afterPause)
 
     const resumed = await h.controller.resume("ses_1")
-    expect(resumed.contract?.state).toBe("RUNNING")
+    expect(resumed.contract?.state).toBe("EXECUTING")
     expect(h.host.admitted.length).toBe(afterPause + 1)
     await h.dispose()
   })

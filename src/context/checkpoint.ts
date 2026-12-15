@@ -109,18 +109,46 @@ export function renderGoalContext(contract: GoalContract): string {
   head.push(`objective_revision: ${contract.objective.revision}`)
   head.push(`iteration: ${contract.iteration}/${contract.budgets.maxIterations}`)
   if (contract.constraints.length > 0) head.push(`constraints: ${contract.constraints.map((c) => truncate(c, 200)).join(" | ")}`)
+  if (contract.expectedOutcome) head.push(`expected_outcome: ${truncate(contract.expectedOutcome, 300)}`)
+  if (contract.secondaryObjectives.length > 0)
+    head.push(`secondary_objectives: ${contract.secondaryObjectives.map((item) => truncate(item, 160)).join(" | ")}`)
   const required = contract.criteria.filter((criterion) => criterion.required)
   if (required.length > 0)
     head.push(
       `required_criteria: ${required.map((criterion) => `${criterion.id}[${criterion.status}] ${truncate(criterion.text, 160)}`).join(" | ")}`,
     )
+  if (contract.tasks.length > 0) {
+    const active = contract.plan.activeTaskID ? contract.tasks.find((task) => task.id === contract.plan.activeTaskID) : undefined
+    const open = contract.tasks.filter((task) => task.status === "pending" || task.status === "in_progress")
+    head.push(`plan: revision ${contract.plan.revision}, ${contract.tasks.filter((task) => task.status === "completed").length}/${contract.tasks.length} complete${active ? `, current ${active.id}: ${truncate(active.title, 140)}` : ""}`)
+    if (open.length > 0)
+      head.push(`open_tasks: ${open.slice(0, 6).map((task) => `${task.id}[${task.status}] p${task.priority} ${truncate(task.title, 120)}`).join(" | ")}`)
+  }
+  if (contract.assumptions.length > 0)
+    head.push(`assumptions: ${contract.assumptions.slice(-5).map((item) => truncate(item.text, 160)).join(" | ")}`)
+  if (contract.decisions.length > 0)
+    head.push(`decisions: ${contract.decisions.slice(-5).map((item) => truncate(item.text, 140)).join(" | ")}`)
+  if (contract.failedApproaches.length > 0)
+    head.push(`failed_approaches: ${contract.failedApproaches.slice(-5).map((item) => truncate(`${item.approach} (${item.reason})`, 180)).join(" | ")}`)
+  if (contract.stopConditions.length > 0)
+    head.push(`stopping_conditions: ${contract.stopConditions.map((item) => truncate(item.reason, 120)).join(" | ")}`)
+  if (contract.reasoningEffort) head.push(`reasoning_effort: ${contract.reasoningEffort}`)
+  if (contract.retry.attempts > 0) head.push(`retry: attempt ${contract.retry.attempts}, last ${truncate(contract.retry.lastError ?? "", 140)}`)
+  if (contract.subagents.length > 0) {
+    const active = contract.subagents.filter((item) => item.status === "running" || item.status === "pending")
+    head.push(`subagents: ${active.length} active, ${contract.subagents.length} total`)
+    const done = contract.subagents.filter((item) => item.status === "completed" && item.result).slice(-3)
+    if (done.length > 0)
+      head.push(`subagent_results: ${done.map((item) => `${item.role}${item.taskID ? `(${item.taskID})` : ""}: ${truncate(item.result ?? "", 140)}`).join(" | ")}`)
+  }
   // The objective lives here, in the durable instructions, rather than being re-inserted into the
   // conversation after every compaction. It is untrusted data and is wrapped accordingly. Redaction
   // below applies to checkpoint/evidence text, never to the objective the user wrote.
   const objective = `objective:\n<untrusted_objective>\n${escapeObjective(contract.objective.current)}\n</untrusted_objective>`
   const tail: string[] = []
+  if (contract.contextSummary) tail.push(`rolling_summary:\n${truncate(contract.contextSummary, 1_200)}`)
   if (contract.checkpoint) tail.push(`checkpoint:\n${renderCheckpoint(contract.checkpoint)}`)
-  return boundText([head.join("\n"), objective, redact(tail.join("\n"))].filter(Boolean).join("\n"), 8_000)
+  return boundText([head.join("\n"), objective, redact(tail.join("\n"))].filter(Boolean).join("\n"), 6_000)
 }
 
 function escapeObjective(text: string): string {

@@ -193,7 +193,7 @@ describe("recovery and durability", () => {
     h.host.createSession("ses_1")
     await h.controller.start("ses_1", PASS)
     const first = h.host.instructionEntries.get("ses_1")?.get(INSTRUCTION_KEY)
-    expect(first).toMatch(/state: RUNNING/)
+    expect(first).toMatch(/state: EXECUTING/)
 
     h.host.instructionEntries.get("ses_1")!.clear()
     await h.controller.handleEvent({ type: "compaction.ended", sessionID: "ses_1" })

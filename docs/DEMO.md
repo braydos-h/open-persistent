@@ -4,6 +4,12 @@ This is the reproducible end-to-end demonstration used to validate the implement
 paid model API: a deterministic OpenAI-compatible mock provider stands in for the worker and the
 reviewer.
 
+## Demo video
+
+[**Watch the demo video**](demo.mp4) (56 s, 1920×1080) — recorded against real OpenCode 2.5.1 with
+the deterministic mock provider: autonomous completion with check-gated verification and a reviewer
+verdict, followed by a resting run that spends zero tokens until a file wakes it.
+
 ## Prerequisites
 
 - Node 20+
@@ -40,8 +46,9 @@ What the harness does:
 | Autonomous completion, check-gated | `COMPLETED`; `check1: pass (exit 0)`; reviewerCalls 1 |
 | Multi-iteration execution | `COMPLETED` after 2 continuations; `STEP3.txt` present |
 | Context compaction mid-run | `COMPLETED`; objective survived compaction |
-| Resting | `RESTING` with **0** model calls; file wake → `RUNNING` with 1 request |
+| Resting | `RESTING` with **0** model calls; file wake → `EXECUTING` with 1 request |
 | Pause / resume / cancel | `PAUSED` with 0 calls; resume admits 1; `CANCELLED` with 0 after |
+| On / off / reset controls | `DISABLED` after `/persistent off`; new start refused; `/persistent on` resumed; `/persistent reset` cleared state |
 | Native goal conflict | persistent run `PAUSED` (`native_goal_conflict`); second start refused |
 | Failed verification | `PAUSED` (stagnation) or `FAILED`; check `fail`; **0 reviewer calls** |
 | Provider failure | run stops (`PAUSED`/`FAILED`); never `COMPLETED` |
@@ -74,8 +81,8 @@ npm test
 ```
 
 ```text
-Test Files  16 passed (16)
-     Tests  161 passed (161)
+Test Files  22 passed (22)
+     Tests  227 passed (227)
 ```
 
 ## Integration suite
@@ -85,7 +92,7 @@ OPENCODE_BIN=/tmp/opencode-2.5.1/.../opencode npm run test:integration
 ```
 
 ```text
-✓ tests/integration/persistent.integration.test.ts (1 test) ~26 s
+✓ tests/integration/persistent.integration.test.ts (1 test) ~28 s
 ```
 
 The integration test refuses to run against a version outside the pinned 2.5.x/2.6.x range, so an

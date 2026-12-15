@@ -20,7 +20,7 @@ const contract = createContract({
 
 describe("status rendering", () => {
   it("renders the target status block", () => {
-    const running = transition(contract, "RUNNING", "started", 2_000)
+    const running = transition(contract, "EXECUTING", "started", 2_000)
     const text = renderStatus(running, 2_000 + 5_040_000)
     expect(text).toContain("∞ Persistent Mode")
     expect(text).toContain("Objective: Migrate the repository to TypeScript")
@@ -42,17 +42,18 @@ describe("status rendering", () => {
     expect(text).toContain("Waiting for:")
     expect(text).toContain("build changed")
     expect(text).toContain("Stop: paused")
-    expect(stateLabel("BUDGET_EXHAUSTED")).toBe("Budget exhausted")
+    expect(stateLabel("PAUSED")).toBe("Paused")
+    expect(stateLabel("EXECUTING")).toBe("Executing")
   })
 
   it("renders a compact line from a partial summary without throwing", () => {
-    const partial = { state: "RUNNING" } as unknown as Parameters<typeof renderCompact>[0]
+    const partial = { state: "EXECUTING" } as unknown as Parameters<typeof renderCompact>[0]
     expect(renderCompact(partial)).toContain("Executing")
     expect(renderCompact(partial)).toContain("iter 0")
   })
 
   it("renders a compact line and checkpoint history", () => {
-    const running = transition(contract, "RUNNING", "started", 2_000)
+    const running = transition(contract, "EXECUTING", "started", 2_000)
     const compact = renderCompact(running)
     expect(compact).toContain("∞ Executing")
     expect(compact).toContain("iter 0")
@@ -61,7 +62,7 @@ describe("status rendering", () => {
       seq: 3,
       at: 2_000,
       objectiveRevision: 1,
-      phase: "RUNNING",
+      phase: "EXECUTING",
       objective: contract.objective.current,
       constraints: contract.constraints,
       completed: ["edit src/a.ts"],

@@ -33,7 +33,7 @@ describe("goal contract", () => {
   it("creates a versioned contract with authoritative user constraints", () => {
     const created = contract({ constraints: ["keep the public API"], criteria: ["all tests pass"] })
     expect(created.schemaVersion).toBe(CURRENT_SCHEMA_VERSION)
-    expect(created.state).toBe("CREATED")
+    expect(created.state).toBe("DISABLED")
     expect(created.objective.revision).toBe(1)
     expect(created.constraints).toEqual(["keep the public API"])
     expect(created.criteria[0]?.source).toBe("user")

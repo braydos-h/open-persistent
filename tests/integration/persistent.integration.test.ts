@@ -50,13 +50,17 @@ describe("integration: real OpenCode with a deterministic mock provider", () => 
 
     expect(result.resting.stateWhileResting).toBe("RESTING")
     expect(result.resting.modelCallsWhileResting).toBe(0)
-    expect(result.resting.stateAfterWake).toBe("RUNNING")
+    expect(result.resting.stateAfterWake).toBe("EXECUTING")
     expect(result.resting.modelCallsAfterWake).toBeGreaterThan(0)
 
     expect(result.control.paused).toBe("PAUSED")
     expect(result.control.callsWhilePaused).toBe(0)
     expect(result.control.cancelled).toBe("CANCELLED")
     expect(result.control.callsAfterCancel).toBe(0)
+
+    expect(result.extendedControls.disabled).toBe("DISABLED")
+    expect(result.extendedControls.refusedAfterOff).toBe(true)
+    expect(result.extendedControls.resetCleared).toBe(true)
 
     expect(result.nativeGoal.paused).toBe("PAUSED")
     expect(result.nativeGoal.refusedSecondStart).toBe(true)

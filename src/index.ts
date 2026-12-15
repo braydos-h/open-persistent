@@ -10,4 +10,7 @@ const plugin: Plugin.Plugin = {
 export default plugin
 export { PersistentRpc }
 export { createPlugin }
-export type { GoalContract } from "./core/types.js"
+export { parseCommand, HELP } from "./plugin/command.js"
+export { loadConfig, loadPersistentConfig, DEFAULT_CONFIG } from "./config.js"
+export type { PersistentConfig } from "./config.js"
+export type { GoalContract, PersistentState } from "./core/types.js"

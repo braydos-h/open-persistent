@@ -45,10 +45,10 @@ confirmed broken, what changed, what was tested, and what remains limited.
    the rest timer is armed only on success.
 9. **`/persistent checkpoint` could throw after losing a write race.** It now writes a checkpoint
    record only when the mutation returned a committed contract.
-10. **A user message that woke a resting run left it in `RESTING`.** It is now moved to `RUNNING`
+10. **A user message that woke a resting run left it in `RESTING`.** It is now moved to `EXECUTING`
     without queueing a second synthetic prompt; the user's turn is governed by the next boundary.
 11. **Editing a resting/waiting run admitted a continuation while still resting.** Objective edits
-    now disarm the scheduler, re-open parked states to `RUNNING`, retract an old admission, and reset
+    now disarm the scheduler, re-open parked states to `EXECUTING`, retract an old admission, and reset
     stale progress/failure/criterion state.
 12. **A deleted child session cancelled the parent run.** Event handling now only applies
     session deletion, native-goal conflict and matching permission replies to the run's own session.
@@ -162,7 +162,7 @@ Observed 2.5.1 harness result (one run):
 | Scenario | Result |
 |---|---|
 | completion | `COMPLETED`, check pass, reviewer 1 |
-| resting / file wake | `RESTING` with 0 calls; wake → `RUNNING`, 1 call |
+| resting / file wake | `RESTING` with 0 calls; wake → `EXECUTING`, 1 call |
 | pause / resume / cancel | 0 calls paused, 1 admission resume, 0 after cancel |
 | native goal | `PAUSED` (`native_goal_conflict`), second start refused |
 | multi-iteration | `COMPLETED`, iteration 2, 3 step writes |

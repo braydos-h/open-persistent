@@ -5,6 +5,7 @@ import { boundText, redact, truncate } from "../core/goal-contract.js"
 import { errorMessage } from "../core/errors.js"
 import { reviewerPrompt, reviewerSystemPrompt } from "../context/prompts.js"
 import type { RoundEvidence } from "../progress/stagnation.js"
+import { classifyFailure } from "../resources/retries.js"
 
 export interface ReviewerRequest {
   readonly contract: GoalContract
@@ -12,6 +13,8 @@ export interface ReviewerRequest {
   readonly checks: readonly CheckResult[]
   readonly workspaceFingerprint: string
   readonly now: number
+  /** Optional backoff sleep used before retrying transient provider errors. */
+  readonly sleep?: (ms: number) => Promise<void>
 }
 
 export interface ReviewerOutcome {
@@ -76,6 +79,10 @@ export interface ParsedVerdict {
   readonly evidence: readonly string[]
   readonly unresolved: readonly string[]
   readonly nextActions: readonly string[]
+  readonly improvements?: readonly string[]
+  readonly qualityScore?: number
+  readonly assumptions?: readonly string[]
+  readonly tasks?: readonly { readonly title: string; readonly priority?: number; readonly dependsOn?: readonly string[] }[]
 }
 
 /** Strict validation. A malformed or unsupported reply is rejected, never coerced. */
@@ -104,12 +111,54 @@ export function parseVerdict(text: string): ParsedVerdict | undefined {
   if (evidence === undefined || unresolved === undefined || nextActions === undefined) return undefined
   // A COMPLETE verdict without any cited evidence is not actionable evidence.
   if (decision === "COMPLETE" && evidence.length === 0) return undefined
+  const improvementsRaw = value["improvements"]
+  const improvements = improvementsRaw === undefined ? undefined : stringArray(improvementsRaw, 8)
+  if (improvementsRaw !== undefined && improvements === undefined) return undefined
+  const assumptionsRaw = value["assumptions"]
+  const assumptions = assumptionsRaw === undefined ? undefined : stringArray(assumptionsRaw, 8)
+  if (assumptionsRaw !== undefined && assumptions === undefined) return undefined
+  let qualityScore: number | undefined
+  if (value["quality_score"] !== undefined) {
+    const score = value["quality_score"]
+    if (typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 1) return undefined
+    qualityScore = score
+  }
+  let tasks: ParsedVerdict["tasks"]
+  if (value["tasks"] !== undefined) {
+    if (!Array.isArray(value["tasks"])) return undefined
+    const parsedTasks: { title: string; priority?: number; dependsOn?: readonly string[] }[] = []
+    for (const item of value["tasks"].slice(0, 10)) {
+      if (typeof item !== "object" || item === null) return undefined
+      const record = item as Record<string, unknown>
+      const title = record["title"]
+      if (typeof title !== "string" || title.trim() === "") return undefined
+      const priority = record["priority"]
+      if (priority !== undefined && (typeof priority !== "number" || !Number.isFinite(priority))) return undefined
+      const dependsRaw = record["depends_on"] ?? record["dependsOn"]
+      let dependsOn: readonly string[] | undefined
+      if (dependsRaw !== undefined) {
+        const parsedDeps = stringArray(dependsRaw, 10)
+        if (!parsedDeps) return undefined
+        dependsOn = parsedDeps
+      }
+      parsedTasks.push({
+        title: truncate(redact(title), 200),
+        ...(priority !== undefined ? { priority: Math.max(0, Math.min(100, Math.round(priority))) } : {}),
+        ...(dependsOn ? { dependsOn } : {}),
+      })
+    }
+    tasks = parsedTasks
+  }
   return {
     decision: decision as VerdictDecision,
     reason: truncate(redact(reason), 600),
     evidence,
     unresolved,
     nextActions,
+    ...(improvements && improvements.length > 0 ? { improvements } : {}),
+    ...(qualityScore !== undefined ? { qualityScore } : {}),
+    ...(assumptions && assumptions.length > 0 ? { assumptions } : {}),
+    ...(tasks && tasks.length > 0 ? { tasks } : {}),
   }
 }
 
@@ -161,6 +210,13 @@ export async function requestVerdict(host: HostPort, request: ReviewerRequest): 
       lastError = errorMessage(error)
       tokensKnown = false
       costKnown = false
+      if (attempt < maxAttempts && request.sleep) {
+        const classification = classifyFailure(error)
+        if (classification.kind === "transient") {
+          const delay = Math.min(30_000, contract.budgets.retryBaseMs * 2 ** (attempt - 1))
+          await request.sleep(classification.retryAfterMs ?? delay)
+        }
+      }
       continue
     }
 
@@ -193,6 +249,10 @@ export async function requestVerdict(host: HostPort, request: ReviewerRequest): 
         evidence: parsed.evidence,
         unresolved: parsed.unresolved,
         nextActions: parsed.nextActions,
+        ...(parsed.improvements ? { improvements: parsed.improvements } : {}),
+        ...(parsed.qualityScore !== undefined ? { qualityScore: parsed.qualityScore } : {}),
+        ...(parsed.assumptions ? { assumptions: parsed.assumptions } : {}),
+        ...(parsed.tasks ? { tasks: parsed.tasks } : {}),
         objectiveRevision: contract.objective.revision,
         workspaceFingerprint: request.workspaceFingerprint,
         reviewerModel: model,

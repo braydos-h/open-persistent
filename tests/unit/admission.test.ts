@@ -16,7 +16,7 @@ describe("admission gate", () => {
     expect(resumed.ok).toBe(false)
     expect(resumed.message).toMatch(/exhausted/i)
     expect(h.host.admitted.length).toBe(before)
-    expect((await h.controller.status("ses_1"))?.state).toBe("BUDGET_EXHAUSTED")
+    expect((await h.controller.status("ses_1"))?.state).toBe("PAUSED")
     await h.dispose()
   })
 

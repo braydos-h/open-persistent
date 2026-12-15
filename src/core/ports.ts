@@ -60,6 +60,8 @@ export interface SessionInfo {
   readonly directory?: string
   readonly title?: string
   readonly archived?: boolean
+  readonly projectID?: string
+  readonly model?: { readonly providerID: string; readonly modelID: string; readonly variant?: string }
   /** Cumulative session usage reported by the host, when available. */
   readonly tokens?: {
     readonly input: number
@@ -97,12 +99,20 @@ export type HostEvent =
       readonly signature: string
       readonly title?: string
       readonly error?: string
+      readonly callID?: string
     }
   | { readonly type: "permission.asked"; readonly sessionID: string; readonly requestID: string; readonly action: string; readonly resources: readonly string[] }
   | { readonly type: "permission.replied"; readonly sessionID: string; readonly requestID: string; readonly reply: string }
   | { readonly type: "session.deleted"; readonly sessionID: string }
   | { readonly type: "session.created"; readonly sessionID: string; readonly parentID?: string }
   | { readonly type: "compaction.ended"; readonly sessionID: string }
+  | {
+      readonly type: "retry.scheduled"
+      readonly sessionID: string
+      readonly attempt: number
+      readonly at: number
+      readonly error: string
+    }
   | { readonly type: "inbox.enqueued"; readonly sessionID: string; readonly inboxID: string; readonly kind: string; readonly metadata?: Record<string, unknown> }
   | { readonly type: "inbox.delivered"; readonly sessionID: string; readonly inboxID: string }
   | { readonly type: "mcp.event"; readonly server: string; readonly event: string; readonly data: unknown }
@@ -154,6 +164,47 @@ export interface HostCapabilities {
   readonly automation: boolean
   readonly nativeGoal: boolean
   readonly version: string
+  /** Same-turn continuation through the idle hook when the host exposes it. */
+  readonly sameTurnContinuation?: boolean
+  /** Cross-turn idle-event fallback when the idle hook is unavailable. */
+  readonly crossTurnFallback?: boolean
+  /** Hook names detected on the installed host at startup. */
+  readonly hooks?: readonly string[]
+  readonly subagents?: boolean
+  readonly worktrees?: boolean
+  readonly toolHooks?: boolean
+}
+
+export interface ModelCapabilityInfo {
+  readonly providerID?: string
+  readonly modelID?: string
+  readonly variants: readonly string[]
+  readonly reasoningEfforts: readonly string[]
+  readonly tools: boolean
+  readonly context?: number
+  readonly output?: number
+  readonly compatible: boolean
+  readonly reason?: string
+}
+
+export interface DelegateInput {
+  readonly parentSessionID: string
+  readonly runID: string
+  readonly role: "planner" | "implementation" | "research" | "reviewer" | "verification"
+  readonly prompt: string
+  readonly title: string
+  readonly depth: number
+  readonly directory?: string
+  readonly worktree?: boolean
+  readonly agent?: string
+  readonly model?: { readonly providerID: string; readonly modelID: string }
+  readonly taskID?: string
+}
+
+export interface DelegateResult {
+  readonly sessionID: string
+  readonly directory?: string
+  readonly worktree?: string
 }
 
 /**
@@ -218,4 +269,14 @@ export interface HostPort {
   nativeGoal(sessionID: string): Promise<NativeGoalState | undefined>
   /** Pause a native `/goal` through the documented command surface. */
   pauseNativeGoal(sessionID: string): Promise<boolean>
+
+  /** Inspect the session model and whether it supports the requested reasoning effort. */
+  modelCapabilities?(sessionID: string, reasoningEffort?: string): Promise<ModelCapabilityInfo | undefined>
+  /** Start a tracked child session for an independent subtask. */
+  delegate?(input: DelegateInput): Promise<DelegateResult>
+  /** Stop a child session when the parent is cancelled. */
+  cancelSession?(sessionID: string): Promise<void>
+  /** Optional isolated worktree for a delegated task. */
+  createWorktree?(input: { name: string; branch?: string }): Promise<{ directory: string } | undefined>
+  removeWorktree?(input: { directory: string; force?: boolean }): Promise<void>
 }

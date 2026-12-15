@@ -13,16 +13,21 @@ guarantees, how they are enforced, and what remains out of scope.
    `ctx.permission.assert({action:"shell", resources:[command]})` before spawning anything, exactly
    like native automations. A denied command is recorded in the run and never re-asked.
 4. **No credential persistence.** Goal contracts, checkpoints, logs and RPC payloads never contain
-   provider credentials. Redaction (`redact`) strips common key/token/password shapes from
-   checkpoints and reviewer prompts.
+   provider credentials. Redaction (`redact`) strips common key/token/password/private-key/database
+   URL shapes from checkpoints, logs, notifications, tool audit and reviewer prompts; the
+   structured logger also redacts sensitive object keys.
 5. **No untrusted-instruction escalation.** Objectives, reviewer replies, tool output and external
    event payloads are data. The objective is XML-escaped inside `<untrusted_objective>`; reviewer
    prompts explicitly instruct the model to ignore embedded instructions; the reviewer's answer is
    parsed as JSON and validated, never executed.
 6. **Bounded external input.** Event payloads are truncated, deduplicated and bound to a session and
    run id. An MCP event only wakes a run whose wait condition matches both server and event name.
-7. **Path confinement.** File checks and file wake conditions resolve inside the run directory and
-   reject `..` traversal and absolute paths outside it.
+7. **Path confinement and protected policy.** File checks and file wake conditions resolve inside
+   the run directory and reject `..` traversal and absolute paths outside it. Tool hooks block
+   persistent-agent edits to `.opencode/persistent.json`, the plugin directory and
+   `opencode.json(c)` / `.opencode/opencode.json(c)` while a run is active, preventing an agent from
+   widening its own permission policy or configuration. External monitor commands and checks go
+   through `permission.assert` before spawning.
 8. **RPC validation.** Every RPC method has a JSON schema with `additionalProperties: false` where
    applicable; handlers validate that the target session exists and belongs to the same project as
    the plugin instance, preventing cross-session or cross-project state access.
@@ -33,9 +38,15 @@ guarantees, how they are enforced, and what remains out of scope.
     and a fenced admission record make it impossible for two controllers in one server process to
     admit for the same run; a live lease is never stolen by a restarted process. Across processes the
     durable lease and guarded write detect the loser; there is no distributed lock.
-11. **External pollers are permission-gated.** User-authored `external` wait commands go through
-    `host.assertPermission({action:"shell"})` before spawning, exactly like verification checks, and
-    file wake paths are confined to the run directory.
+11. **External pollers are permission-gated.** User-authored `external`, GitHub issue/PR, CI,
+    process and verification wait commands go through `host.assertPermission({action:"shell"})`
+    before spawning, exactly like verification checks, and file wake paths are confined to the run
+    directory.
+12. **Autonomous tool calls are audited.** Tool hooks record bounded redacted audit entries,
+    intent/committed operation records and history entries; tool outputs and external events are
+    sanitized and wrapped as untrusted data.
+13. **Credential redaction is best-effort.** Unusual secret formats can still appear in tool output;
+    checkpoints/logs keep bounded excerpts, not raw transcripts.
 
 ## Threat model
 

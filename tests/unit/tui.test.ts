@@ -76,7 +76,7 @@ const UNAVAILABLE = { type: "rpc.unavailable", message: "RPC is unavailable: ope
 
 describe("TUI part", () => {
   it("registers a slash command, a status slot and shortcuts", async () => {
-    const fake = fakeContext("RUNNING")
+    const fake = fakeContext("EXECUTING")
     const plugin = createTuiPlugin()
     expect(plugin.id).toBe("opencode.persistent.tui")
     const cleanup = await plugin.setup(fake.context as never)
@@ -86,12 +86,22 @@ describe("TUI part", () => {
     expect(slash.slash.arguments).toBe(true)
     expect(fake.slots[0].append).toBe("session.composer.top")
     const layer = fake.commands[1]
-    expect(layer.commands.map((command: any) => command.bind)).toEqual(["alt+p", "alt+s", "alt+c"])
+    expect(layer.commands.map((command: any) => command.bind)).toEqual([
+      "alt+p",
+      "alt+r",
+      "alt+s",
+      "alt+c",
+      "alt+d",
+      "alt+v",
+      "alt+e",
+      "alt+,",
+    ])
+    expect(slash.slash.aliases).toContain("goal")
     expect(typeof cleanup).toBe("function")
   })
 
   it("sends the raw slash arguments to the server-side parser", async () => {
-    const fake = fakeContext("RUNNING")
+    const fake = fakeContext("EXECUTING")
     await createTuiPlugin().setup(fake.context as never)
     const slash = fake.commands[0].commands[0]
     await slash.run("Migrate the repo --check 'npm test'")
@@ -101,7 +111,7 @@ describe("TUI part", () => {
   })
 
   it("shows a full status dialog when the reply is multi-line", async () => {
-    const fake = fakeContext("RUNNING", { ok: true, message: "∞ Persistent Mode\nState: Executing" })
+    const fake = fakeContext("EXECUTING", { ok: true, message: "∞ Persistent Mode\nState: Executing" })
     await createTuiPlugin().setup(fake.context as never)
     await fake.commands[0].commands[0].run("status")
     expect(fake.alerts).toHaveLength(1)
@@ -109,7 +119,7 @@ describe("TUI part", () => {
   })
 
   it("refreshes from server-published changes", async () => {
-    const fake = fakeContext("RUNNING")
+    const fake = fakeContext("EXECUTING")
     await createTuiPlugin().setup(fake.context as never)
     await vi.waitFor(() => expect(fake.rpcCalls.some(([kind]) => kind === "get")).toBe(true))
     fake.listeners[0]?.({ details: { type: "rpc.opencode.persistent.changed", data: { sessionID: "ses_1", run: { state: "PAUSED" } } } })
@@ -126,7 +136,7 @@ describe("TUI part", () => {
   })
 
   it("retries while the server RPC is unavailable instead of showing [object Object]", async () => {
-    const fake = fakeContext("RUNNING", undefined, {
+    const fake = fakeContext("EXECUTING", undefined, {
       onCommand: (_input, callCount) => {
         if (callCount < 3) throw UNAVAILABLE
         return { ok: true, message: "Persistent run started." }
@@ -141,7 +151,7 @@ describe("TUI part", () => {
   })
 
   it("shows a readable message when the server RPC never becomes available", async () => {
-    const fake = fakeContext("RUNNING", undefined, {
+    const fake = fakeContext("EXECUTING", undefined, {
       onCommand: () => {
         throw UNAVAILABLE
       },
@@ -155,7 +165,7 @@ describe("TUI part", () => {
   }, 15_000)
 
   it("formats plain-object RPC errors by their message", async () => {
-    const fake = fakeContext("RUNNING", undefined, {
+    const fake = fakeContext("EXECUTING", undefined, {
       onCommand: () => {
         throw { type: "rpc.internal", message: "boom from server" }
       },
@@ -168,7 +178,7 @@ describe("TUI part", () => {
 
   it("creates and opens a session from the home screen when starting a run", async () => {
     const fake = fakeContext(
-      "RUNNING",
+      "EXECUTING",
       { ok: true, message: "Persistent run started." },
       { route: () => ({ type: "home" }) },
     )
@@ -181,7 +191,7 @@ describe("TUI part", () => {
   })
 
   it("does not create a session for status from the home screen", async () => {
-    const fake = fakeContext("RUNNING", undefined, { route: () => ({ type: "home" }) })
+    const fake = fakeContext("EXECUTING", undefined, { route: () => ({ type: "home" }) })
     await createTuiPlugin().setup(fake.context as never)
     await fake.commands[0].commands[0].run("status")
     expect(fake.createCalls).toHaveLength(0)
@@ -190,7 +200,7 @@ describe("TUI part", () => {
   })
 
   it("refreshes the status when a session is rendered for the first time", async () => {
-    const fake = fakeContext("RUNNING", undefined, { route: () => ({ type: "home" }) })
+    const fake = fakeContext("EXECUTING", undefined, { route: () => ({ type: "home" }) })
     await createTuiPlugin().setup(fake.context as never)
     expect(fake.rpcCalls.some(([kind]) => kind === "get")).toBe(false)
     fake.slots[0].render({ sessionID: "ses_9" })
@@ -201,12 +211,82 @@ describe("TUI part", () => {
   })
 
   it("refreshes the status when the focused session changes", async () => {
-    const fake = fakeContext("RUNNING")
+    const fake = fakeContext("EXECUTING")
     await createTuiPlugin().setup(fake.context as never)
     await vi.waitFor(() => expect(fake.rpcCalls.some(([kind]) => kind === "get")).toBe(true))
     fake.listeners[0]?.({ details: { type: "tui.session.select", data: { sessionID: "ses_other" } } })
     await vi.waitFor(() => {
       expect(fake.rpcCalls.some(([kind, input]) => kind === "get" && input?.sessionID === "ses_other")).toBe(true)
     })
+  })
+
+  it("shows resting state and expands execution details with Alt+D", async () => {
+    const fake = fakeContext("RESTING", undefined, {
+      onGet: () => ({
+        run: {
+          runID: "run_1",
+          state: "RESTING",
+          objective: { current: "Wait for CI" },
+          iteration: 3,
+          createdAt: Date.now() - 65_000,
+          usage: { totalTokens: 4321, costKnown: true, costUsd: 0.12 },
+          tasks: [
+            { id: "t1", title: "investigate", status: "completed" },
+            { id: "t2", title: "implement", status: "pending" },
+          ],
+          plan: { activeTaskID: "t2" },
+          criteria: [{ required: true, status: "met" }],
+          waits: [{ kind: "time", reason: "check CI", nextAt: Date.now() + 60_000 }],
+          notifications: [{ kind: "warning", message: "budget approaching 90%", acknowledged: false }],
+        },
+      }),
+    })
+    await createTuiPlugin().setup(fake.context as never)
+    const render = fake.slots[0].render
+    const collect = (value: unknown): string[] => {
+      if (typeof value === "string" || typeof value === "number") return [String(value)]
+      if (Array.isArray(value)) return value.flatMap(collect)
+      if (value && typeof value === "object" && "props" in value) return collect((value as { props: unknown }).props)
+      if (value && typeof value === "object") return Object.values(value as Record<string, unknown>).flatMap(collect)
+      return []
+    }
+    const textOf = () => collect(render({ sessionID: "ses_1" })).join(" ").replace(/\s+/g, " ")
+    await vi.waitFor(() => {
+      const text = textOf()
+      expect(text).toContain("∞ Resting")
+      expect(text).toContain("Wait for CI")
+    })
+    const details = fake.commands[1].commands.find((command: any) => command.id === "persistent.details")
+    details.run()
+    await vi.waitFor(() => {
+      const text = textOf()
+      expect(text).toContain("Phase: Resting")
+      expect(text).toContain("Current: implement")
+      expect(text).toMatch(/Tasks 1\s*\/\s*2/)
+      expect(text).toContain("Next wake:")
+      expect(text).toContain("budget approaching 90%")
+    })
+  })
+
+  it("sends completion and failure notifications and routes settings", async () => {
+    const fake = fakeContext("EXECUTING", { ok: true, message: "∞ Persistent settings\nMode: enabled" })
+    await createTuiPlugin().setup(fake.context as never)
+    fake.listeners[0]?.({
+      details: {
+        type: "rpc.opencode.persistent.changed",
+        data: { sessionID: "ses_1", run: { runID: "run_1", state: "COMPLETED", objective: { current: "done" } } },
+      },
+    })
+    expect(fake.toasts.some((toast: any) => toast.title === "Persistent run completed" && toast.variant === "success")).toBe(true)
+    fake.listeners[0]?.({
+      details: {
+        type: "rpc.opencode.persistent.changed",
+        data: { sessionID: "ses_1", run: { runID: "run_1", state: "FAILED", stopReason: { message: "boom" } } },
+      },
+    })
+    expect(fake.toasts.some((toast: any) => toast.title === "Persistent run failed" && toast.variant === "error")).toBe(true)
+    const settings = fake.commands[1].commands.find((command: any) => command.id === "persistent.settings")
+    await settings.run()
+    expect(fake.rpcCalls.some(([kind, input]) => kind === "command" && input?.text === "settings")).toBe(true)
   })
 })
