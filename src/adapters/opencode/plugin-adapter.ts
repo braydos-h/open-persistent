@@ -1,10 +1,13 @@
 import type { Plugin } from "@opencode/plugin"
 import type {
   AdmitInput,
+  DelegateInput,
+  DelegateResult,
   GenerateResult,
   HostCapabilities,
   HostEvent,
   HostPort,
+  ModelCapabilityInfo,
   NativeGoalState,
   SessionInfo,
   WorkspaceState,
@@ -204,6 +207,17 @@ export function mapEvent(raw: RawEvent): HostEvent | undefined {
       return sessionID ? { type: "session.created", sessionID, ...(asString(data["parentID"]) ? { parentID: asString(data["parentID"])! } : {}) } : undefined
     case "session.compaction.ended":
       return sessionID ? { type: "compaction.ended", sessionID } : undefined
+    case "session.retry.scheduled": {
+      if (!sessionID) return undefined
+      const error = asRecord(data["error"])
+      return {
+        type: "retry.scheduled",
+        sessionID,
+        attempt: asNumber(data["attempt"]) ?? 0,
+        at: asNumber(data["at"]) ?? 0,
+        error: asString(error?.["message"]) ?? errorMessage(data["error"]),
+      }
+    }
     case "session.inbox.enqueued": {
       if (!sessionID) return undefined
       const item = asRecord(data["item"])
@@ -259,11 +273,29 @@ export class OpenCodePluginAdapter implements HostPort {
     this.directory = ctx.location.directory
     this.projectID = ctx.location.project.id
     this.workspaceCanonical = ctx.location.project.canonical
+    const hooks: string[] = []
+    if (typeof (ctx.session as unknown as { hook?: unknown }).hook === "function") {
+      for (const name of [
+        "experimental.idle",
+        "prompt",
+        "context",
+        "compaction",
+        "retry",
+        "model.request",
+        "experimental.model.resolve",
+      ]) hooks.push(name)
+    }
     this.capabilities = {
       instructionsEntry: typeof ctx.session.instructions?.entry?.put === "function",
       automation: typeof ctx.experimental?.automation?.create === "function",
-      nativeGoal: true,
+      nativeGoal: typeof ctx.rpc === "function",
       version: ctx.app.version,
+      sameTurnContinuation: hooks.includes("experimental.idle"),
+      crossTurnFallback: typeof ctx.event?.subscribe === "function",
+      hooks,
+      subagents: typeof (ctx.session as unknown as { create?: unknown }).create === "function",
+      worktrees: typeof (ctx.worktree as unknown as { create?: unknown })?.create === "function",
+      toolHooks: typeof (ctx.tool as unknown as { hook?: unknown })?.hook === "function",
     }
   }
 
@@ -280,10 +312,17 @@ export class OpenCodePluginAdapter implements HostPort {
       const session = await this.ctx.session.get({ sessionID: sessionID as never })
       const tokens = session.tokens
       const costUsd = typeof session.cost === "number" && Number.isFinite(session.cost) ? session.cost : undefined
+      const model = asRecord(session.model)
+      const modelID = asString(model?.["id"]) ?? asString(model?.["modelID"])
+      const providerID = asString(model?.["providerID"])
       return {
         id: session.id,
         ...(session.parentID ? { parentID: session.parentID } : {}),
         ...(session.title ? { title: session.title } : {}),
+        ...(session.projectID ? { projectID: session.projectID } : {}),
+        ...(providerID && modelID
+          ? { model: { providerID, modelID, ...(asString(model?.["variant"]) ? { variant: asString(model?.["variant"]) } : {}) } }
+          : {}),
         archived: session.time?.archived !== undefined,
         ...(tokens
           ? {
@@ -513,5 +552,126 @@ export class OpenCodePluginAdapter implements HostPort {
       this.log("could not pause the native goal", { error: errorMessage(error) })
       return false
     }
+  }
+
+  async modelCapabilities(sessionID: string, reasoningEffort?: string): Promise<ModelCapabilityInfo | undefined> {
+    try {
+      const session = await this.ctx.session.get({ sessionID: sessionID as never })
+      const ref = asRecord(session.model)
+      const modelID = asString(ref?.["id"]) ?? asString(ref?.["modelID"])
+      const providerID = asString(ref?.["providerID"])
+      let models: unknown = undefined
+      try {
+        models = await this.ctx.model.list()
+      } catch {
+        models = undefined
+      }
+      const list = Array.isArray(models) ? models : Array.isArray(asRecord(models)?.["data"]) ? (asRecord(models)!["data"] as unknown[]) : []
+      const found = list.map(asRecord).find((item) => item && asString(item["id"]) === modelID && (!providerID || asString(item["providerID"]) === providerID))
+      if (!found) {
+        // Unknown custom providers/models are allowed; only clearly incompatible models are rejected.
+        return {
+          ...(providerID ? { providerID } : {}),
+          ...(modelID ? { modelID } : {}),
+          variants: [],
+          reasoningEfforts: [],
+          tools: true,
+          compatible: true,
+        }
+      }
+      const variants = Array.isArray(found["variants"])
+        ? found["variants"]
+            .map((item) => (typeof item === "string" ? item : asString(asRecord(item)?.["id"])))
+            .filter((item): item is string => Boolean(item))
+        : []
+      const capabilities = asRecord(found["capabilities"]) ?? {}
+      const tools = typeof capabilities["tools"] === "boolean" ? capabilities["tools"] : true
+      const reasoning = asRecord(capabilities["reasoning"])
+      const efforts = Array.isArray(reasoning?.["effort"])
+        ? reasoning["effort"].filter((item): item is string => typeof item === "string")
+        : []
+      const limit = asRecord(found["limit"])
+      const supports =
+        reasoningEffort === undefined ||
+        efforts.includes(reasoningEffort) ||
+        variants.includes(reasoningEffort)
+      return {
+        ...(providerID ? { providerID } : {}),
+        ...(modelID ? { modelID } : {}),
+        variants,
+        reasoningEfforts: efforts,
+        tools,
+        ...(asNumber(limit?.["context"]) !== undefined ? { context: asNumber(limit?.["context"]) } : {}),
+        ...(asNumber(limit?.["output"]) !== undefined ? { output: asNumber(limit?.["output"]) } : {}),
+        compatible: tools && supports,
+        ...(!tools
+          ? { reason: "the selected model does not support tools, which autonomous execution requires" }
+          : !supports
+            ? { reason: `the selected model does not support reasoning effort "${reasoningEffort}"` }
+            : {}),
+      }
+    } catch (error) {
+      this.log("could not inspect model capabilities", { error: errorMessage(error) })
+      return undefined
+    }
+  }
+
+  async delegate(input: DelegateInput): Promise<DelegateResult> {
+    let agent: string | undefined = input.agent
+    if (!agent) {
+      try {
+        const agents = await this.ctx.agent.list()
+        const list = Array.isArray(agents) ? agents : Array.isArray(asRecord(agents)?.["data"]) ? (asRecord(agents)!["data"] as unknown[]) : []
+        const matches = (id: string) => list.some((item) => asString(asRecord(item)?.["id"]) === id)
+        const candidate = input.role === "planner" ? ["plan", "planner"] : input.role === "reviewer" ? ["reviewer", "plan"] : ["general", "build", input.role]
+        agent = candidate.find(matches)
+      } catch {
+        agent = undefined
+      }
+    }
+    const created = await this.ctx.session.create({
+      parentID: input.parentSessionID as never,
+      title: input.title,
+      ...(agent ? { agent: agent as never } : {}),
+      ...(input.model ? { model: { providerID: input.model.providerID, id: input.model.modelID } as never } : {}),
+    })
+    const sessionID = String(created.id)
+    await this.ctx.session.prompt({
+      sessionID: sessionID as never,
+      text: input.prompt,
+      delivery: "queue",
+      metadata: { source: "opencode-persistent", runID: input.runID, role: input.role, ...(input.taskID ? { taskID: input.taskID } : {}) },
+    })
+    return { sessionID, ...(input.directory ? { directory: input.directory, worktree: input.directory } : {}) }
+  }
+
+  async cancelSession(sessionID: string): Promise<void> {
+    try {
+      await this.ctx.session.interrupt({ sessionID: sessionID as never, resume: false })
+    } catch (error) {
+      this.log("could not cancel child session", { sessionID, error: errorMessage(error) })
+    }
+  }
+
+  async createWorktree(input: { name: string; branch?: string }): Promise<{ directory: string } | undefined> {
+    const worktree = this.ctx.worktree as unknown as {
+      create?: (input: { projectID: string; name?: string; branch?: string }) => Promise<{ directory?: string }>
+    }
+    if (typeof worktree.create !== "function") return undefined
+    const created = await worktree.create({
+      projectID: this.ctx.location.project.id,
+      name: input.name,
+      ...(input.branch ? { branch: input.branch } : {}),
+    })
+    const directory = asString(created?.directory)
+    return directory ? { directory } : undefined
+  }
+
+  async removeWorktree(input: { directory: string; force?: boolean }): Promise<void> {
+    const worktree = this.ctx.worktree as unknown as {
+      remove?: (input: { projectID: string; directory: string; force: boolean }) => Promise<void>
+    }
+    if (typeof worktree.remove !== "function") return
+    await worktree.remove({ projectID: this.ctx.location.project.id, directory: input.directory, force: input.force ?? true })
   }
 }

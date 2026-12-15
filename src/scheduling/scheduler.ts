@@ -1,7 +1,17 @@
-import type { Clock, CommandRunner, FileSystemPort, FileWatchHandle, TimerHandle } from "../core/ports.js"
+import type { Clock, CommandRunner, FileSystemPort, FileWatchHandle, TimerHandle, WorkspaceState } from "../core/ports.js"
 import type { WaitCondition } from "../core/types.js"
-import { backoffMs, dedupKey, nextDueAt, pollsExhausted, validateCondition } from "./conditions.js"
+import {
+  backoffMs,
+  dedupKey,
+  isPollCondition,
+  nextDueAt,
+  pollCommand,
+  pollsExhausted,
+  validateCondition,
+  type PollCondition,
+} from "./conditions.js"
 import { resolveWithin } from "../core/paths.js"
+import { matchesEventFilter, sanitizeExternalData } from "../security/sanitization.js"
 
 export interface WakeEvent {
   readonly runID: string
@@ -18,6 +28,8 @@ export interface SchedulerOptions {
   readonly fs: FileSystemPort
   readonly commands?: CommandRunner
   readonly directory: string
+  /** Read-only workspace snapshot for git-change monitoring. */
+  readonly workspace?: () => Promise<WorkspaceState>
   /** Duplicate wake keys inside this window are dropped. */
   readonly dedupWindowMs: number
   /** File events are collapsed for this long before a wake is emitted. */
@@ -28,6 +40,9 @@ export interface SchedulerOptions {
   readonly maxRestMs: number
   /** How long an external poll command may run. */
   readonly externalTimeoutMs: number
+  /** Maximum wakes accepted per run in `wakeRateWindowMs`; 0 disables the rate limit. */
+  readonly wakeRateLimit?: number
+  readonly wakeRateWindowMs?: number
   /** Permission gate for user-authored external poll commands. */
   readonly authorize?: (runID: string, command: string) => Promise<void>
   readonly onWake: (event: WakeEvent) => void | Promise<void>
@@ -47,11 +62,12 @@ interface Armed {
  *
  * Resting never calls a model: it arms timers, file watchers and bounded pollers, and emits a wake
  * event when one of them fires. Duplicate events are dropped, file events are debounced, polling
- * backs off, and every rest has a maximum duration and a cancellation path.
+ * backs off, wakes are rate-limited, and every rest has a maximum duration and a cancellation path.
  */
 export class RestScheduler {
   private readonly runs = new Map<string, Map<string, Armed>>()
   private readonly recent = new Map<string, number>()
+  private readonly recentWakes = new Map<string, number[]>()
   private readonly restStarted = new Map<string, number>()
   private readonly expiries = new Map<string, TimerHandle>()
 
@@ -109,6 +125,7 @@ export class RestScheduler {
 
   disarmAll(): void {
     for (const runID of [...this.runs.keys()]) this.disarm(runID)
+    this.recentWakes.clear()
   }
 
   /** Number of armed conditions for a run (tests assert that a cancelled rest leaves nothing behind). */
@@ -212,12 +229,17 @@ export class RestScheduler {
         entry.watchers.push(handle)
         return
       }
-      case "external": {
+      case "external":
+      case "git":
+      case "github-issue":
+      case "github-pr":
+      case "ci":
+      case "process": {
         if (pollsExhausted(condition)) return
         const delay = Math.max(0, condition.nextAt - this.options.clock.now())
         entry.timers.push(
           this.options.clock.setTimeout(() => {
-            void this.pollExternal(runID, condition)
+            void this.pollCondition(runID, condition)
           }, delay),
         )
         return
@@ -230,46 +252,92 @@ export class RestScheduler {
     }
   }
 
-  private async pollExternal(runID: string, condition: Extract<WaitCondition, { kind: "external" }>): Promise<void> {
+  private async pollCondition(runID: string, condition: Exclude<PollCondition, { kind: "interval" }>): Promise<void> {
+    if (condition.kind === "git") {
+      await this.pollGit(runID, condition)
+      return
+    }
+    const command = pollCommand(condition)
+    if (!command) {
+      this.options.onError?.(new Error(`${condition.kind} condition has no poll command`), { runID, conditionID: condition.id })
+      return
+    }
+    await this.pollCommand(runID, condition, command)
+  }
+
+  private async pollGit(runID: string, condition: Extract<WaitCondition, { kind: "git" }>): Promise<void> {
+    if (!this.options.workspace) {
+      this.options.onError?.(new Error("git wait conditions need workspace access"), { runID, conditionID: condition.id })
+      return
+    }
+    let fingerprint: string
+    try {
+      const workspace = await this.options.workspace()
+      const files = condition.path
+        ? workspace.changedFiles.filter((file) => file === condition.path || file.startsWith(`${condition.path}/`))
+        : workspace.changedFiles
+      fingerprint = `${workspace.fingerprint}:${[...files].sort().join(",")}`
+    } catch (error) {
+      this.options.onError?.(error, { runID, conditionID: condition.id })
+      return
+    }
+    await this.finishPoll(runID, condition, fingerprint, false)
+  }
+
+  private async pollCommand(runID: string, condition: Exclude<PollCondition, { kind: "interval" | "git" }>, command: string): Promise<void> {
     const runner = this.options.commands
     if (!runner) {
-      this.options.onError?.(new Error("external wait conditions need a command runner"), { runID, conditionID: condition.id })
+      this.options.onError?.(new Error(`${condition.kind} wait conditions need a command runner`), { runID, conditionID: condition.id })
       return
     }
     try {
-      // External pollers are user-authored commands, but they still go through the host's permission
-      // system before anything is spawned. A denial stops the poller; it is never retried unapproved.
-      await this.options.authorize?.(runID, condition.command)
+      // External/monitor pollers still go through the host's permission system before anything is
+      // spawned. A denial stops the poller; it is never retried unapproved.
+      await this.options.authorize?.(runID, command)
     } catch (error) {
       this.options.onError?.(error, { runID, conditionID: condition.id })
       return
     }
     let fingerprint: string
+    let matchesFilter = true
     try {
       const result = await runner.run({
-        command: condition.command,
+        command,
         cwd: this.options.directory,
         timeoutMs: this.options.externalTimeoutMs,
       })
-      fingerprint = `${result.exitCode}:${result.stdout.trim().slice(0, 4_000)}`
+      const output = sanitizeExternalData(result.stdout.trim(), 4_000)
+      fingerprint = sanitizeExternalData(`${result.exitCode}:${output}`, 4_000)
+      const filter = "filter" in condition ? condition.filter : undefined
+      matchesFilter = matchesEventFilter(filter, fingerprint)
     } catch (error) {
       this.options.onError?.(error, { runID, conditionID: condition.id })
       return
     }
+    await this.finishPoll(runID, condition, fingerprint, !matchesFilter)
+  }
+
+  private async finishPoll(
+    runID: string,
+    condition: Exclude<PollCondition, { kind: "interval" }>,
+    fingerprint: string,
+    suppressWake: boolean,
+  ): Promise<void> {
     const changed = condition.lastFingerprint !== undefined && condition.lastFingerprint !== fingerprint
+    const nextInterval = backoffMs(condition.intervalMs, condition.polls, this.options.maxBackoffMs)
     const advanced = {
       ...condition,
       polls: condition.polls + 1,
-      nextAt: this.options.clock.now() + backoffMs(condition.intervalMs, condition.polls, this.options.maxBackoffMs),
+      nextAt: this.options.clock.now() + nextInterval,
       lastFingerprint: fingerprint,
     }
-    if (changed) {
+    if (changed && !suppressWake) {
       await this.emit({
         runID,
         conditionID: condition.id,
-        kind: "external",
+        kind: condition.kind,
         reason: condition.reason,
-        detail: fingerprint.slice(0, 500),
+        detail: sanitizeExternalData(fingerprint, 500),
         dedupKey: dedupKey(advanced, fingerprint),
         at: this.options.clock.now(),
       })
@@ -281,7 +349,10 @@ export class RestScheduler {
    * Forward a host event to any matching condition.
    * Returns the number of conditions the event matched.
    */
-  async notify(runID: string, event: { kind: "background" | "user" | "mcp"; detail: string; work?: string; server?: string; event?: string }): Promise<number> {
+  async notify(
+    runID: string,
+    event: { kind: "background" | "user" | "mcp"; detail: string; work?: string; server?: string; event?: string; filter?: string },
+  ): Promise<number> {
     const armed = this.runs.get(runID)
     if (!armed) return 0
     let matched = 0
@@ -290,13 +361,15 @@ export class RestScheduler {
       if (condition.kind !== event.kind) continue
       if (condition.kind === "background" && event.work && condition.work !== event.work) continue
       if (condition.kind === "mcp" && (condition.server !== event.server || condition.event !== event.event)) continue
+      const filter = condition.kind === "mcp" ? condition.filter : event.filter
+      if (!matchesEventFilter(filter, event.detail)) continue
       matched++
       await this.emit({
         runID,
         conditionID: condition.id,
         kind: condition.kind,
         reason: condition.reason,
-        detail: event.detail,
+        detail: sanitizeExternalData(event.detail, 500),
         dedupKey: dedupKey(condition, event.detail),
         at: this.options.clock.now(),
       })
@@ -307,6 +380,21 @@ export class RestScheduler {
   private async emit(event: WakeEvent): Promise<void> {
     const last = this.recent.get(event.dedupKey)
     if (last !== undefined && event.at - last < this.options.dedupWindowMs) return
+    const limit = this.options.wakeRateLimit ?? 0
+    if (limit > 0) {
+      const windowMs = Math.max(1, this.options.wakeRateWindowMs ?? 60_000)
+      const recent = (this.recentWakes.get(event.runID) ?? []).filter((at) => event.at - at < windowMs)
+      if (recent.length >= limit) {
+        this.recentWakes.set(event.runID, recent)
+        this.options.onError?.(new Error(`wake rate limit (${limit} per ${windowMs}ms) reached`), {
+          runID: event.runID,
+          conditionID: event.conditionID,
+        })
+        return
+      }
+      recent.push(event.at)
+      this.recentWakes.set(event.runID, recent)
+    }
     this.recent.set(event.dedupKey, event.at)
     // Keep the dedup table bounded.
     if (this.recent.size > 512) {
@@ -328,12 +416,12 @@ export class RestScheduler {
       this.options.onError?.(error, { runID: event.runID, conditionID: event.conditionID })
     }
   }
-
 }
 
 export function nextWakeAt(conditions: readonly WaitCondition[]): number | undefined {
   let earliest: number | undefined
   for (const condition of conditions) {
+    if (isPollCondition(condition) && pollsExhausted(condition)) continue
     const due = nextDueAt(condition)
     if (due === undefined) continue
     if (earliest === undefined || due < earliest) earliest = due

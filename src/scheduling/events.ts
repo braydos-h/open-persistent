@@ -21,6 +21,7 @@ export interface EventEffects {
   readonly steer?: { readonly text?: string }
   readonly inbox?: { readonly inboxID: string; readonly kind: string }
   readonly nativeGoal?: { readonly status: string | null }
+  readonly retryScheduled?: { readonly attempt: number; readonly at: number; readonly error: string }
 }
 
 export function interpret(event: HostEvent): EventEffects {
@@ -89,6 +90,8 @@ export function interpret(event: HostEvent): EventEffects {
       return { wake: { kind: "mcp", detail: JSON.stringify(event.data ?? null).slice(0, 500), server: event.server, event: event.event } }
     case "session.created":
       return {}
+    case "retry.scheduled":
+      return { retryScheduled: { attempt: event.attempt, at: event.at, error: event.error } }
     case "native.goal":
       return { nativeGoal: { status: event.status } }
   }

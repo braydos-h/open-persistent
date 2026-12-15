@@ -3,12 +3,15 @@ import type {
   BackgroundWork,
   CommandResult,
   CommandRunner,
+  DelegateInput,
+  DelegateResult,
   FileSystemPort,
   FileWatchHandle,
   GenerateResult,
   HostCapabilities,
   HostEvent,
   HostPort,
+  ModelCapabilityInfo,
   NativeGoalState,
   SessionInfo,
   WorkspaceState,
@@ -61,10 +64,17 @@ export class FakeHost implements HostPort {
   readonly instructionEntries = new Map<string, Map<string, string>>()
   readonly interrupts: { sessionID: string; resume: boolean }[] = []
   readonly compactions: string[] = []
+  readonly delegated: DelegateInput[] = []
+  readonly cancelledSessions: string[] = []
+  readonly worktrees: { name: string; directory: string; removed?: boolean }[] = []
+  readonly prompts = new Map<string, string[]>()
 
   workspaceState: WorkspaceState = { changedFiles: [], fingerprint: "ws-0", vcs: "git", fingerprintKind: "content" }
   nativeGoalState: NativeGoalState | undefined
   permissionBehaviour: "allow" | "deny" | "throw" = "allow"
+  /** Model compatibility returned by `modelCapabilities`. */
+  modelSupport: Partial<ModelCapabilityInfo> = {}
+  delegationError?: Error
   /** Reviewer replies, consumed in order. A function receives the prompt. */
   reviewer: (prompt: string) => string | GenerateResult = () => '{"decision":"CONTINUE","reason":"keep going"}'
   generateError?: Error
@@ -87,6 +97,12 @@ export class FakeHost implements HostPort {
       automation: false,
       nativeGoal: true,
       version: "2.5.1-fake",
+      sameTurnContinuation: true,
+      crossTurnFallback: true,
+      hooks: ["experimental.idle", "prompt", "context", "compaction", "retry", "model.request"],
+      subagents: true,
+      worktrees: true,
+      toolHooks: true,
       ...(options.capabilities ?? {}),
     }
   }
@@ -153,6 +169,8 @@ export class FakeHost implements HostPort {
       ...(session.parentID ? { parentID: session.parentID } : {}),
       directory: this.directory,
       ...(session.archived === undefined ? {} : { archived: session.archived }),
+      projectID: this.projectID,
+      model: { providerID: "mock", modelID: "mock-model" },
       tokens,
       costUsd,
     }
@@ -265,6 +283,51 @@ export class FakeHost implements HostPort {
     if (!this.nativeGoalState) return false
     this.nativeGoalState = { ...this.nativeGoalState, status: "paused" }
     return true
+  }
+
+  async modelCapabilities(_sessionID: string, reasoningEffort?: string): Promise<ModelCapabilityInfo | undefined> {
+    const efforts = [...(this.modelSupport.reasoningEfforts ?? ["low", "medium", "high", "xhigh", "max"])]
+    const variants = [...(this.modelSupport.variants ?? efforts)]
+    const requestedOk = reasoningEffort === undefined || efforts.includes(reasoningEffort) || variants.includes(reasoningEffort)
+    const baseCompatible = this.modelSupport.compatible ?? true
+    return {
+      providerID: this.modelSupport.providerID ?? "mock",
+      modelID: this.modelSupport.modelID ?? "mock-model",
+      variants,
+      reasoningEfforts: efforts,
+      tools: this.modelSupport.tools ?? true,
+      ...(this.modelSupport.context !== undefined ? { context: this.modelSupport.context } : {}),
+      ...(this.modelSupport.output !== undefined ? { output: this.modelSupport.output } : {}),
+      compatible: baseCompatible && requestedOk,
+      ...(this.modelSupport.reason ? { reason: this.modelSupport.reason } : !requestedOk ? { reason: `reasoning effort ${reasoningEffort} is not supported by this model` } : {}),
+    }
+  }
+
+  async delegate(input: DelegateInput): Promise<DelegateResult> {
+    this.delegated.push(input)
+    if (this.delegationError) throw this.delegationError
+    const sessionID = `ses_child_${this.delegated.length}`
+    const session = this.createSession(sessionID, input.parentSessionID)
+    if (input.directory) (session as { directory?: string }).directory = input.directory
+    this.prompts.set(sessionID, [input.prompt])
+    return { sessionID, ...(input.directory ? { directory: input.directory, worktree: input.directory } : {}) }
+  }
+
+  async cancelSession(sessionID: string): Promise<void> {
+    this.cancelledSessions.push(sessionID)
+    const session = this.sessions.get(sessionID)
+    if (session) session.pendingInput = 0
+  }
+
+  async createWorktree(input: { name: string; branch?: string }): Promise<{ directory: string } | undefined> {
+    const directory = `${this.directory}/.worktrees/${input.name.replace(/[^a-zA-Z0-9._/-]+/g, "-")}`
+    this.worktrees.push({ name: input.name, directory })
+    return { directory }
+  }
+
+  async removeWorktree(input: { directory: string; force?: boolean }): Promise<void> {
+    const found = this.worktrees.find((item) => item.directory === input.directory)
+    if (found) found.removed = true
   }
 
   /** Emit a host event through a controller. */

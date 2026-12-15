@@ -7,6 +7,53 @@ function storeKey(runID: string): string {
   return `store:${runID}`
 }
 
+const BACKUP_PREFIX = "backup:run:"
+const LOG_PREFIX = "log:"
+
+export function backupKey(runID: string): string {
+  return `${BACKUP_PREFIX}${runID}`
+}
+
+/** Build a checkpoint snapshot from the durable contract without mutating it. */
+export function createCheckpoint(contract: GoalContract, now: number): Checkpoint {
+  const previous = contract.checkpoint
+  const requiredOpen = contract.criteria.filter((criterion) => criterion.required && criterion.status !== "met")
+  return {
+    seq: contract.checkpointCount + 1,
+    at: now,
+    objectiveRevision: contract.objective.revision,
+    phase: contract.state,
+    objective: contract.objective.current,
+    constraints: contract.constraints,
+    completed: previous?.completed ?? contract.tasks.filter((task) => task.status === "completed").map((task) => task.title),
+    outstanding: requiredOpen.map((criterion) => `${criterion.id}: ${criterion.text}`),
+    decisions: previous?.decisions ?? contract.decisions.slice(-8).map((decision) => decision.text),
+    modifiedFiles: previous?.modifiedFiles ?? [],
+    testResults: previous?.testResults ?? [],
+    knownFailures: previous?.knownFailures ?? [],
+    blockers: previous?.blockers ?? contract.tasks.filter((task) => task.status === "blocked").map((task) => task.title),
+    nextActions: previous?.nextActions ?? [],
+    usage: contract.usage,
+    iteration: contract.iteration,
+  }
+}
+
+/** True when the raw run record exists but cannot be decoded as a contract. */
+export async function hasCorruptRun(storage: StoragePort, runID: string): Promise<boolean> {
+  const raw = await storage.get(`run:${runID}`)
+  return raw !== undefined && raw !== null && migrateContract(raw) === undefined
+}
+
+/** Attempt to restore the last known-good backup for a corrupted run record. */
+export async function recoverCorruptedState(storage: StoragePort, runID: string): Promise<GoalContract | undefined> {
+  const raw = await storage.get(backupKey(runID))
+  if (raw === undefined || raw === null) return undefined
+  const recovered = migrateContract(raw)
+  if (!recovered) return undefined
+  await storage.set(`run:${runID}`, recovered as unknown as never)
+  return recovered
+}
+
 /**
  * Durable store for goal contracts, operations and checkpoints.
  *
@@ -39,7 +86,25 @@ export class RunStore {
     return `ckpt:${runID}:${String(seq).padStart(8, "0")}`
   }
 
+  static modeKey(sessionID: string): string {
+    return `mode:${sessionID}`
+  }
+
+  /** Per-session `/persistent on|off` preference. Undefined means default (off until a run is started). */
+  async mode(sessionID: string): Promise<"on" | "off" | undefined> {
+    const value = await this.storage.get(RunStore.modeKey(sessionID))
+    return value === "on" || value === "off" ? value : undefined
+  }
+
+  async setMode(sessionID: string, mode: "on" | "off"): Promise<void> {
+    await this.storage.set(RunStore.modeKey(sessionID), mode as unknown as never)
+  }
+
   async put(contract: GoalContract): Promise<void> {
+    // Keep a last-known-good copy outside the primary record so a corrupted/torn write can be
+    // recovered without losing the objective. This is a plain write: recovery only reads it when
+    // the primary record fails validation.
+    await this.storage.set(backupKey(contract.runID), contract as unknown as never)
     await this.storage.set(RunStore.runKey(contract.runID), contract as unknown as never)
     // Never let a stale write for an older terminal run clobber the index of a newer run in the
     // same session. New runs link explicitly after creation.
@@ -56,7 +121,18 @@ export class RunStore {
   async get(runID: string): Promise<GoalContract | undefined> {
     const raw = await this.storage.get(RunStore.runKey(runID))
     if (raw === undefined || raw === null) return undefined
-    return migrateContract(raw)
+    const contract = migrateContract(raw)
+    if (contract) return contract
+    // Corrupted primary record: recover from the last known-good backup and rewrite the primary.
+    const backup = await this.storage.get(backupKey(runID))
+    const recovered = backup === undefined || backup === null ? undefined : migrateContract(backup)
+    if (!recovered) return undefined
+    try {
+      await this.storage.set(RunStore.runKey(runID), recovered as unknown as never)
+    } catch {
+      // Still return the recovered value; the next write can repair storage.
+    }
+    return recovered
   }
 
   async bySession(sessionID: string): Promise<GoalContract | undefined> {
@@ -75,7 +151,14 @@ export class RunStore {
     const entries = await this.scanAll("run:")
     const out: GoalContract[] = []
     for (const entry of entries) {
-      const contract = migrateContract(entry.value)
+      let contract = migrateContract(entry.value)
+      if (!contract) {
+        const runID = entry.key.startsWith("run:") ? entry.key.slice(4) : undefined
+        if (runID) {
+          const backup = await this.storage.get(backupKey(runID))
+          if (backup !== undefined && backup !== null) contract = migrateContract(backup)
+        }
+      }
       if (contract) out.push(contract)
     }
     return out.sort((a, b) => b.updatedAt - a.updatedAt)
@@ -84,12 +167,14 @@ export class RunStore {
   async delete(runID: string): Promise<void> {
     const contract = await this.get(runID)
     await this.storage.remove(RunStore.runKey(runID))
+    await this.storage.remove(backupKey(runID))
     if (contract) {
       const current = await this.storage.get(RunStore.sessionKey(contract.sessionID))
       if (current === contract.runID) await this.storage.remove(RunStore.sessionKey(contract.sessionID))
     }
     for (const entry of await this.scanAll(`op:${runID}:`)) await this.storage.remove(entry.key)
     for (const entry of await this.scanAll(`ckpt:${runID}:`)) await this.storage.remove(entry.key)
+    for (const entry of await this.scanAll(`${LOG_PREFIX}${runID}:`)) await this.storage.remove(entry.key)
   }
 
   /**
@@ -116,7 +201,12 @@ export class RunStore {
         schemaVersion: CURRENT_SCHEMA_VERSION,
         updatedAt: Math.max(next.updatedAt, current.updatedAt + 1),
       }
-      await this.put(stored)
+      // Preserve the previous good record as the recovery backup before overwriting.
+      await this.storage.set(backupKey(expected.runID), current as unknown as never)
+      await this.storage.set(RunStore.runKey(stored.runID), stored as unknown as never)
+      const indexed = await this.storage.get(RunStore.sessionKey(stored.sessionID))
+      if (indexed === undefined || indexed === stored.runID)
+        await this.storage.set(RunStore.sessionKey(stored.sessionID), stored.runID as unknown as never)
       return stored
     })
   }
@@ -202,6 +292,25 @@ export class RunStore {
 
   async pruneOperations(runID: string, keep: number): Promise<void> {
     const entries = await this.scanAll(`op:${runID}:`)
+    if (entries.length <= keep) return
+    const sorted = [...entries].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+    for (const entry of sorted.slice(0, sorted.length - keep)) await this.storage.remove(entry.key)
+  }
+
+  async putLog(runID: string, seq: number, record: unknown): Promise<void> {
+    await this.storage.set(`${LOG_PREFIX}${runID}:${String(seq).padStart(10, "0")}`, record as never)
+  }
+
+  async listLogs(runID: string, limit = 200): Promise<unknown[]> {
+    const entries = await this.scanAll(`${LOG_PREFIX}${runID}:`)
+    return entries
+      .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+      .map((entry) => entry.value)
+      .slice(-limit)
+  }
+
+  async pruneLogs(runID: string, keep: number): Promise<void> {
+    const entries = await this.scanAll(`${LOG_PREFIX}${runID}:`)
     if (entries.length <= keep) return
     const sorted = [...entries].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
     for (const entry of sorted.slice(0, sorted.length - keep)) await this.storage.remove(entry.key)

@@ -257,7 +257,7 @@ describe("adversarial concurrency", () => {
     await h.controller.start("ses_1", { objective: "work", checks: [] })
     h.deliver()
     await h.controller.handleEvent({ type: "session.deleted", sessionID: "ses_child" })
-    expect((await h.controller.status("ses_1"))?.state).toBe("RUNNING")
+    expect((await h.controller.status("ses_1"))?.state).toBe("EXECUTING")
     await h.dispose()
   })
 

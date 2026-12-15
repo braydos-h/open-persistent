@@ -16,36 +16,60 @@ its existing session. It does not fork OpenCode, patch core, or require a partic
 
 | Area | Status |
 |---|---|
-| Core lifecycle, durable contract, guarded writes, admission fence | **Implemented and unit-tested** (161 tests, 16 files) |
-| Deterministic checks, reviewer, budgets, resting/wake, recovery | **Implemented and unit-tested** |
-| Real OpenCode integration | **Tested against OpenCode 2.5.1 and 2.4.5** (11 scenarios, deterministic mock provider) |
-| OpenCode 2.4.x | **2.4.5 integration-tested**; other 2.4 patches share the API surface |
+| Core lifecycle, durable contract, guarded writes, admission fence | **Implemented and unit-tested** (227 tests, 22 files) |
+| Goal planning/task graph, steering, continuous improvement, checks, reviewer, budgets, retries/circuit breaker, resting/wake, recovery, telemetry, subagents/worktrees, config, security | **Implemented and unit-tested** |
+| Real OpenCode integration | **Tested against OpenCode 2.5.1** (12 scenarios, deterministic mock provider); 2.4.5 was exercised by an earlier core harness run |
+| OpenCode 2.4.x | Peer-compatible; version gate accepts 2.4+; re-run the integration harness before claiming new-feature coverage on 2.4.x |
 | OpenCode 2.6.x | Allowed by the version gate; **not yet tested** |
-| TUI status line and shortcuts | **Implemented, unit-tested only**; no real-TUI integration run |
-| Desktop GUI part | **Not implemented** (the GUI plugin API is experimental) |
+| TUI status line, details, settings and shortcuts | **Implemented, unit-tested only**; no real-TUI integration run |
+| Desktop GUI part | **Not shipped** (conditional checklist item; the GUI plugin API is experimental) |
 | Real-model benchmark | **Experimental, opt-in** (`npm run bench:real`); no published real-model results |
 | Distributed / multi-server execution | **Not supported**; one server process per database (lease + guarded write) |
+
+The item-by-item audit against the requested Persistent Mode checklist is in
+[docs/CHECKLIST.md](docs/CHECKLIST.md).
 
 The distinctions matter: "implemented" does not imply "verified against a real model", and the
 default benchmark still uses a mock provider. See [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
 
 ## What it does
 
-- **Durable goal contract** — objective, revisions, constraints, criteria, checks, budgets, usage,
-  checkpoints, approvals, admission token and stop reason, stored in OpenCode's plugin storage.
-- **Verified completion** — deterministic checks (tests, build, typecheck, files, diffs) plus a
-  structured reviewer verdict. A model cannot declare success without evidence, and a `met`
-  criterion or reviewer verdict is invalidated when the workspace content changes.
-- **True resting** — a `RESTING` state that makes **zero model calls** and wakes on a time, interval,
-  file change, background job, user message, MCP event or an external command's output change.
-- **Restart-safe** — leases, fenced admission records, operation records and recovery plans.
-  Interrupted operations are aborted, never replayed; auto-resume re-checks the world first.
+- **Durable goal contract** — canonical state machine (`DISABLED`, `INITIALIZING`, `PLANNING`,
+  `EXECUTING`, `VERIFYING`, `REVIEWING`, `REFINING`, `RESTING`, `RETRYING`, `WAITING_FOR_USER`,
+  `WAITING_FOR_APPROVAL`, `BLOCKED`, `PAUSED`, `RECOVERING`, `COMPLETED`, `FAILED`, `CANCELLED`),
+  objective revisions, expected outcome/secondary objectives, constraints, assumptions, decisions,
+  failed approaches, criteria, verification evidence, task dependency graph, plan versions,
+  budgets, usage, subagents, checkpoints, approvals, admission token and stop reasons.
+- **Goal planning and steering** — automatic decomposition into dependency-ordered tasks, dynamic
+  replanning on reviewer feedback/revisions, live priority/queued instructions and new constraints.
+- **Verified completion** — deterministic checks (tests, integration/regression tests, build,
+  typecheck, linting, files, diffs, placeholders) plus a structured reviewer verdict with optional
+  improvements/quality score. Completion is rejected if checks fail, criteria are unmet, unfinished
+  markers remain, or the reviewer gives no evidence.
+- **Continuous improvement** — reviewer-driven `REFINING` rounds with score tracking, repeated
+  review detection and diminishing-returns stop; unsuccessful refinements are remembered as failed
+  approaches.
+- **True resting** — `RESTING` makes **zero model calls** and wakes on time, interval, file change,
+  git change, background job, user message, MCP event, GitHub issue/PR activity, CI/CD status,
+  background process or external command output change, with filters, dedup, rate limits, backoff
+  and maximum rest duration.
+- **Resilient** — bounded transient-failure retries with exponential backoff, circuit breaker,
+  restart-safe leases/fenced admission/operation intents (including tool calls), event-stream
+  reconnect and recovery that never replays side effects.
+- **Coordinated subagents** — durable parent/child records, concurrency/depth/dependency limits,
+  file-conflict detection with optional worktree isolation, result aggregation and child cleanup.
+- **Configurable and secure** — global/project JSON config, fixed reasoning effort where supported,
+  model compatibility checks, protected policy paths, permission-gated commands, secret redaction,
+  structured/rotating logs and exportable reports.
 - **Coexists with native Goal Mode** — one controller per session, enforced at start, at every
-  boundary, on resume, on wake and during recovery.
-- **Responsive control** — pause/cancel/edit do not wait behind a reviewer model call, and a
+  boundary, on resume, on wake and during recovery. The server does not overwrite OpenCode's native
+  `/goal` command when present; the TUI `/goal` alias routes to Persistent Mode.
+- **Responsive control** — pause/cancel/edit/on/off do not wait behind a reviewer model call, and a
   continuation queued under an old objective or control epoch is retracted.
-- **TUI status line** — state, iteration, tokens, budget, criteria and the objective, with
-  Alt+P / Alt+S / Alt+C. Implemented but not integration-tested (see status table).
+- **TUI status line** — infinity/resting indicator, state, objective, phase/subtask, tasks, agents,
+  iterations, elapsed, tokens, cost, criteria, checks, next wake, blockers/notifications, pause/
+  resume/stop/details/edit/verify/settings shortcuts. Implemented and unit-tested, not
+  integration-tested in a real TUI (see status table).
 
 ## Install
 
@@ -102,34 +126,65 @@ The plugin is inert until you start a run: it registers no timer and drives no s
 
 | Command | What it does |
 |---|---|
-| `/persistent <objective>` | Start a run. Flags below. |
-| `/persistent status` | State, elapsed, iterations, tokens, budget, criteria, checks, waits, stop reason |
-| `/persistent pause` / `resume` / `cancel` | User control; pause/cancel interrupt in-flight work and retract a queued admission |
-| `/persistent edit <objective>` | New objective revision; invalidates stale verdicts, criteria and queued admissions |
-| `/persistent steer <instruction>` | Adds an instruction to the current run without changing the objective |
-| `/persistent budget maxIterations=200` | Change budgets. Only the user can do this. |
-| `/persistent history [n]` | Newest checkpoints |
+| `/persistent <objective>` / `/goal <objective>` | Start a run. `/goal` is the TUI alias (and a server alias when no native goal command exists). Flags below. |
+| `/persistent on` / `off` | Enable/disable Persistent Mode for this session without restarting OpenCode |
+| `/persistent status` | Objective, state/phase, subtask, tasks, agents, elapsed, tokens/cost, criteria, verification, waits, next wake, blockers, notifications, stop reason |
+| `/persistent pause` / `resume` / `stop` (`cancel`) | User control; pause/cancel interrupt in-flight work, cancel children and retract a queued admission |
+| `/persistent restart` | Restart execution of the same objective from the plan |
+| `/persistent edit <objective>` | New objective revision; invalidates stale verdicts/criteria, replans and flags affected work for revalidation |
+| `/persistent steer <instruction>` | Add an instruction (supports `--priority`, `--queue`, `constraint: ...`) without changing the objective |
+| `/persistent priority <text>` / `queue <text>` | Immediate priority or queued instruction; priority instructions update the active plan |
+| `/persistent plan` | Show the task dependency graph and active subtask |
+| `/persistent pending` / `completed` / `blockers` | Inspect task lists and blockers |
+| `/persistent verify` | Run deterministic verification immediately; failures return to remediation |
+| `/persistent budget [key=value ...]` | Inspect resource usage, or change budgets (user-authorised; supports `unlimited`) |
+| `/persistent history [n]` | Newest checkpoints plus recent execution history |
+| `/persistent logs [n]` / `export` | Structured logs or a full Markdown execution report |
 | `/persistent checkpoint` | Write a checkpoint now (no model call) |
+| `/persistent clear` / `reset` | Clear the active objective / delete saved execution state for the session |
+| `/persistent notifications [ack]` | Show or acknowledge notifications |
+| `/persistent settings` | Show persistent-mode settings and config sources |
 | `/persistent help` | Full help |
 
 Start flags:
 
 ```text
+--expected-outcome <text>  define the expected outcome
+--secondary <text>         secondary objective (repeatable)
 --constraint <text>        user constraint (repeatable, authoritative)
 --criterion <text>         required completion criterion (repeatable)
+--assume <text>            record an assumption (repeatable)
+--task <title>             add an explicit initial task (repeatable)
 --check <command>          deterministic verification command (repeatable)
 --no-checks                disable deterministic checks
 --reviewer <provider/model>  dedicated reviewer model
---max-iterations <n>       iteration budget
---max-tokens <n>           total token budget
+--model <provider/model>   request a specific model
+--agent <name>             request an agent
+--reasoning <effort>       fixed reasoning effort while active (low|medium|high|...)
+--max-iterations <n>       iteration budget (or "unlimited")
+--max-tokens <n>           total token budget ("unlimited" or 0 disables)
 --max-wall <duration>      wall-clock budget (e.g. 2h)
 --max-cost <usd>           cost budget (enforced from reported cost; see limitations)
+--max-failures <n>         maximum consecutive failures
+--max-retries <n>          bounded retries for transient provider failures
+--max-tool-duration <dur>  maximum single check/tool duration
+--stop-at <duration|date>  stop at time
+--stop-iterations <n>      stop after n iterations
+--stop-file <path>         stop when a file exists
+--stop-when <command>      stop when a command succeeds
+--stop <condition>         generic stopping condition
 --takeover                 pause a native /goal on this session first
 --auto-resume              resume automatically after a server restart
 --rest <kind:value>        start resting instead of working:
                            time:10m | interval:5m | file:build/status.json | user |
-                           external:"gh run list"@5m | mcp:ci/check_failed
+                           git[:path] | external:"gh run list"@5m | mcp:ci/check_failed |
+                           github-issue:owner/repo#12@5m | github-pr:owner/repo#12@5m |
+                           ci:owner/repo@5m | process:name@5m
 ```
+
+Project configuration lives in `.opencode/persistent.json`, global configuration in
+`~/.config/opencode/persistent.json`, with environment overrides (`OPENCODE_PERSISTENT_*`).
+Persistent Mode is disabled by default and activates per session on `/persistent`.
 
 The user can keep typing while a run is active: a message steers the current run and is delivered to
 the model; the original objective is not discarded. Pause and cancel stop admission immediately and
@@ -151,8 +206,8 @@ restart recovery. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Verified results
 
-Unit/recovery suite: **161 tests in 16 files**, no network. Integration suite against real OpenCode
-**2.5.1** with a deterministic mock provider (`npm run test:integration`, ~26 s):
+Unit/recovery suite: **227 tests in 22 files**, no network. Integration suite against real OpenCode
+**2.5.1** with a deterministic mock provider (`npm run test:integration`, ~28 s):
 
 | Scenario | Observed result |
 |---|---|
@@ -161,8 +216,9 @@ Unit/recovery suite: **161 tests in 16 files**, no network. Integration suite ag
 | Context compaction mid-run | `COMPLETED`; objective survived compaction |
 | Resting model calls | **0** while `RESTING`; a file creation woke the run with 1 request |
 | Pause / resume / cancel | 0 calls while paused; 1 admission on resume; 0 after cancel |
+| On / off / reset controls | `DISABLED` after `/persistent off`; new start refused; `/persistent on` resumed; `/persistent reset` cleared state |
 | Native goal conflict | persistent run paused; second start refused |
-| Failed verification | `PAUSED` (stagnation) or `FAILED`; check recorded as `fail`; **0 reviewer calls** |
+| Failed verification | `PAUSED` (stagnation); check recorded as `fail`; **0 reviewer calls** |
 | Provider failure | run stops (`PAUSED`/`FAILED`); never a silent completion |
 | Permission denial | check recorded as `denied`; run never `COMPLETED`; 0 reviewer calls |
 | Process kill + restart recovery | same durable run completed after a fresh server resumed it |
@@ -209,8 +265,9 @@ disabled.
 - [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) — matrix, capability fallbacks, packaging
 - [docs/SECURITY.md](docs/SECURITY.md) — guarantees, threat model, non-guarantees
 - [docs/LIMITATIONS.md](docs/LIMITATIONS.md) — what it does not do
+- [docs/CHECKLIST.md](docs/CHECKLIST.md) — item-by-item audit against the requested Persistent Mode checklist
 - [docs/REVIEW.md](docs/REVIEW.md) — 2026-12-13 production-readiness review: confirmed bugs, fixes and test evidence
-- [docs/DEMO.md](docs/DEMO.md) — reproducible demonstration and observed results
+- [docs/DEMO.md](docs/DEMO.md) — reproducible demonstration, observed results and [demo video](docs/demo.mp4)
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — benchmark method, numbers and caveats
 
 ## Licence

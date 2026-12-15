@@ -7,6 +7,7 @@ import type {
   ObjectiveRevision,
   ReviewerVerdict,
   SteeringNote,
+  StopCondition,
   StopReason,
   UsageSnapshot,
   VerificationConfig,
@@ -14,6 +15,7 @@ import type {
 } from "./types.js"
 import { CURRENT_SCHEMA_VERSION, EMPTY_PROGRESS } from "./types.js"
 import { HISTORY_LIMIT, applyTransition } from "./state-machine.js"
+import { createInitialPlan, replanForObjectiveRevision } from "../goals/planner.js"
 
 /** Objective ceiling, matching the native `/goal` and Codex limits. */
 export const MAX_OBJECTIVE_CHARS = 4_000
@@ -34,6 +36,16 @@ export const DEFAULT_BUDGETS: BudgetConfig = {
   maxStalledIterations: 3,
   maxReviewerRetries: 2,
   maxConcurrentSubagents: 3,
+  maxSubagentDepth: 2,
+  maxToolDurationMs: 300_000,
+  maxRetries: 3,
+  retryBaseMs: 1_000,
+  retryMaxMs: 60_000,
+  circuitFailureThreshold: 3,
+  circuitCooldownMs: 300_000,
+  wakeRateLimit: 30,
+  wakeRateWindowMs: 60_000,
+  maxImprovementIterations: 2,
   warnAt: 0.8,
 }
 
@@ -76,15 +88,27 @@ export interface CreateContractInput {
   readonly directory: string
   readonly workspaceCanonical: string
   readonly objective: string
+  readonly expectedOutcome?: string
+  readonly secondaryObjectives?: readonly string[]
   readonly constraints?: readonly string[]
   readonly criteria?: readonly string[]
   readonly checks?: "auto" | readonly CheckSpec[]
   readonly budgets?: Partial<BudgetConfig>
   readonly reviewerModel?: "inherit" | ModelRef
   readonly model?: ModelRef
+  readonly reasoningEffort?: string
   readonly agent?: string
   readonly autoResumeAfterRestart?: boolean
   readonly waits?: readonly WaitCondition[]
+  readonly assumptions?: readonly string[]
+  readonly stopConditions?: readonly StopCondition[]
+  readonly tasks?: readonly {
+    readonly title: string
+    readonly description?: string
+    readonly priority?: number
+    readonly dependencies?: readonly string[]
+    readonly files?: readonly string[]
+  }[]
   readonly owner: string
   readonly now: number
   readonly leaseMs: number
@@ -126,6 +150,21 @@ export function createContract(input: CreateContractInput): GoalContract {
   }
 
   const revision: ObjectiveRevision = { revision: 1, text: objective, at: now, by: "user" }
+  const { tasks, plan } = createInitialPlan({
+    objective,
+    ...(input.expectedOutcome ? { expectedOutcome: input.expectedOutcome } : {}),
+    ...(input.secondaryObjectives ? { secondaryObjectives: input.secondaryObjectives } : {}),
+    constraints,
+    criteria: criteria.map((item) => ({ id: item.id, text: item.text })),
+    ...(input.tasks ? { tasks: input.tasks } : {}),
+    now,
+  })
+  const secondaryObjectives = (input.secondaryObjectives ?? []).map((value) => value.trim()).filter(Boolean)
+  const assumptions = (input.assumptions ?? [])
+    .map((value) => value.trim())
+    .filter(Boolean)
+    .map((text, index) => ({ id: `as_init_${index + 1}`, text: truncate(text, 500), at: now, source: "user" as const }))
+  const stopConditions = input.stopConditions ?? []
 
   return {
     schemaVersion: CURRENT_SCHEMA_VERSION,
@@ -134,24 +173,58 @@ export function createContract(input: CreateContractInput): GoalContract {
     directory: input.directory,
     workspaceCanonical: input.workspaceCanonical,
     sessionID: input.sessionID,
+    enabled: false,
     objective: { original: objective, current: objective, revision: 1, revisions: [revision] },
+    ...(input.expectedOutcome ? { expectedOutcome: input.expectedOutcome.trim() } : {}),
+    secondaryObjectives,
     constraints,
     criteria,
     verification,
     ...(input.model ? { model: input.model } : {}),
+    ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
     ...(input.agent ? { agent: input.agent } : {}),
     reviewer: {
       model: input.reviewerModel ?? "inherit",
       retries: budgets.maxReviewerRetries,
       readOnly: true,
     },
-    state: "CREATED",
+    state: "DISABLED",
     budgets,
     usage: EMPTY_USAGE,
     iteration: 0,
     consecutiveFailures: 0,
     stalledIterations: 0,
     strategyAttempts: 0,
+    plan,
+    tasks,
+    assumptions: assumptions.length > 0 ? assumptions : [],
+    decisions: [],
+    failedApproaches: [],
+    verificationResults: [],
+    stopConditions,
+    pendingFeedback: [],
+    pendingEvents: [],
+    goalHistory: [
+      {
+        version: 1,
+        at: now,
+        objectiveRevision: 1,
+        objective,
+        constraints,
+        criteria: criteria.map((item) => `${item.id}:required:${item.text}`),
+        reason: "run created",
+        by: "user",
+      },
+    ],
+    retry: { attempts: 0, consecutiveFailures: 0, totalRetries: 0 },
+    circuit: { state: "closed", failures: 0 },
+    improvement: { iteration: 0, scores: [], diminishingReturns: false, lastImprovements: [] },
+    subagents: [],
+    audit: [],
+    notifications: [],
+    contextSummary: "",
+    contextUpdatedAt: now,
+    lastProgressAt: now,
     checkpointCount: 0,
     progress: EMPTY_PROGRESS,
     waits: input.waits ?? [],
@@ -161,7 +234,7 @@ export function createContract(input: CreateContractInput): GoalContract {
       {
         at: now,
         kind: "state",
-        state: "CREATED",
+        state: "DISABLED",
         message: `Run created for objective: ${truncate(objective, 160)}`,
       },
     ],
@@ -201,6 +274,17 @@ export function reviseObjective(
     },
   ].slice(-MAX_HISTORY_ENTRIES)
   const { verdict: _dropped, checkpoint: _checkpoint, admission: _admission, ...rest } = contract
+  const replanned = replanForObjectiveRevision(contract.plan, contract.tasks, revision, now, `objective revised by ${by}${note ? `: ${note}` : ""}`)
+  const goalVersion = {
+    version: (contract.goalHistory.at(-1)?.version ?? 0) + 1,
+    at: now,
+    objectiveRevision: revision,
+    objective: next,
+    constraints: [...contract.constraints],
+    criteria: contract.criteria.map((item) => `${item.id}:${item.required ? "required" : "optional"}:${item.text}`),
+    reason: note ?? `objective revised by ${by}`,
+    by,
+  }
   return {
     ...rest,
     objective: {
@@ -215,10 +299,16 @@ export function reviseObjective(
       status: "unknown" as const,
       updatedAt: now,
     })),
+    tasks: replanned.tasks,
+    plan: replanned.plan,
+    goalHistory: [...contract.goalHistory, goalVersion].slice(-30),
     progress: EMPTY_PROGRESS,
     consecutiveFailures: 0,
     stalledIterations: 0,
     strategyAttempts: 0,
+    improvement: { iteration: 0, scores: [], diminishingReturns: false, lastImprovements: [] },
+    retry: { attempts: 0, consecutiveFailures: 0, totalRetries: contract.retry.totalRetries },
+    circuit: { state: "closed", failures: 0 },
     controlEpoch: contract.controlEpoch + 1,
     history,
     updatedAt: now,
@@ -226,7 +316,13 @@ export function reviseObjective(
 }
 
 /** Record a user instruction delivered while the run is active. */
-export function addSteering(contract: GoalContract, text: string, now: number, messageID?: string): GoalContract {
+export function addSteering(
+  contract: GoalContract,
+  text: string,
+  now: number,
+  messageID?: string,
+  options: { readonly priority?: "normal" | "priority"; readonly queue?: "steer" | "queue" } = {},
+): GoalContract {
   const trimmed = text.trim()
   if (!trimmed) return contract
   const note: SteeringNote = {
@@ -234,6 +330,8 @@ export function addSteering(contract: GoalContract, text: string, now: number, m
     text: truncate(trimmed, 2_000),
     at: now,
     pending: true,
+    priority: options.priority ?? "normal",
+    queue: options.queue ?? "steer",
     ...(messageID ? { messageID } : {}),
   }
   const steering = [...contract.steering, note].slice(-MAX_STEERING)
@@ -310,7 +408,7 @@ export function withStop(contract: GoalContract, reason: StopReason): GoalContra
     stopReason: reason,
     history: [
       ...contract.history,
-      { at: reason.at, kind: "state" as const, state: contract.state, message: `${reason.code}: ${reason.message}` },
+      { at: reason.at, kind: "stop" as const, state: contract.state, message: `${reason.code}: ${reason.message}`, data: { code: reason.code } },
     ].slice(-MAX_HISTORY_ENTRIES),
     updatedAt: reason.at,
   }
@@ -429,13 +527,18 @@ export function truncate(text: string, max: number): string {
 const SECRET_PATTERNS: readonly { readonly pattern: RegExp; readonly replacement: string }[] = [
   { pattern: /\bsk-[A-Za-z0-9_-]{16,}\b/g, replacement: "[redacted]" },
   { pattern: /\bgh[pousr]_[A-Za-z0-9]{16,}\b/g, replacement: "[redacted]" },
+  { pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, replacement: "[redacted]" },
   { pattern: /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/g, replacement: "[redacted]" },
   { pattern: /\bAKIA[0-9A-Z]{16}\b/g, replacement: "[redacted]" },
+  { pattern: /\bAIza[0-9A-Za-z_-]{30,}\b/g, replacement: "[redacted]" },
   { pattern: /\b(Bearer\s+)[A-Za-z0-9._-]{16,}/gi, replacement: "$1[redacted]" },
+  { pattern: /\b(Basic\s+)[A-Za-z0-9+/=]{16,}/gi, replacement: "$1[redacted]" },
   { pattern: /\b(api[_-]?key\s*[=:]\s*)(["']?)[^\s"']{8,}\2/gi, replacement: "$1[redacted]" },
   { pattern: /\b(token\s*[=:]\s*)(["']?)[^\s"']{8,}\2/gi, replacement: "$1[redacted]" },
   { pattern: /\b(password\s*[=:]\s*)(["']?)[^\s"']{4,}\2/gi, replacement: "$1[redacted]" },
   { pattern: /\b(secret\s*[=:]\s*)(["']?)[^\s"']{8,}\2/gi, replacement: "$1[redacted]" },
+  { pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, replacement: "[redacted private key]" },
+  { pattern: /(postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s/@]+:[^@\s/]+@/gi, replacement: "$1://[redacted]@" },
 ]
 
 /**

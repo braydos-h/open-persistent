@@ -18,15 +18,17 @@ export interface RecoveryDeps {
   readonly store: RunStore
   readonly now: number
   readonly leaseMs: number
+  /** Optional project scope; runs from another project are never reconciled by this instance. */
+  readonly projectID?: string
   readonly log: (message: string, data?: Record<string, unknown>) => void
 }
 
 const ACTIVE_STATES = new Set<string>([
   ...ADMISSIBLE_STATES,
+  "INITIALIZING",
   "RESTING",
   "WAITING_FOR_APPROVAL",
-  "WAITING_FOR_INPUT",
-  "RETRYING",
+  "WAITING_FOR_USER",
   "RECOVERING",
 ])
 
@@ -47,6 +49,7 @@ export async function planRecovery(deps: RecoveryDeps): Promise<readonly Recover
   const runs = await store.list()
 
   for (const contract of runs) {
+    if (deps.projectID && contract.projectID !== deps.projectID) continue
     if (TERMINAL_STATES.includes(contract.state)) continue
     const session = await host.sessionInfo(contract.sessionID)
     if (!session) {
@@ -60,7 +63,7 @@ export async function planRecovery(deps: RecoveryDeps): Promise<readonly Recover
     }
 
     if (!ACTIVE_STATES.has(contract.state)) {
-      // Parked by the user or already terminal: nothing to reconcile.
+      // Parked by the user (including budget/circuit pauses), disabled, or failed: nothing to reconcile.
       continue
     }
 
@@ -83,10 +86,37 @@ export async function planRecovery(deps: RecoveryDeps): Promise<readonly Recover
       if (op.state === "intent") aborted.push(op.opID)
     }
 
-    const taken: GoalContract = {
+    // Cancel any child sessions that were running as subagents so recovery never orphans them.
+    for (const subagent of contract.subagents) {
+      if ((subagent.status === "running" || subagent.status === "pending") && subagent.sessionID) {
+        try {
+          await host.cancelSession?.(subagent.sessionID)
+        } catch {
+          // Best-effort child cleanup; the lost child will not drive the parent run.
+        }
+      }
+    }
+    const lostSubagents = contract.subagents.map((subagent) =>
+      subagent.status === "running" || subagent.status === "pending"
+        ? { ...subagent, status: "failed" as const, error: "interrupted by server restart", finishedAt: now }
+        : subagent,
+    )
+
+    let taken: GoalContract = {
       ...contract,
+      subagents: lostSubagents,
       lease: { owner: host.owner, epoch: contract.lease.epoch + 1, acquiredAt: now, expiresAt: now + leaseMs },
       controlEpoch: contract.controlEpoch + 1,
+    }
+    try {
+      const workspace = await host.workspace()
+      taken = recordHistory(taken, {
+        kind: "recovery",
+        message: `reconciled workspace fingerprint ${workspace.fingerprint} after restart; a fresh continuation will re-check filesystem state`,
+        data: { workspaceFingerprint: workspace.fingerprint, changedFiles: workspace.changedFiles.slice(0, 20) },
+      }, now)
+    } catch {
+      // Workspace reconciliation is best effort; the fresh continuation still re-checks state.
     }
 
     if (aborted.length > 0) {

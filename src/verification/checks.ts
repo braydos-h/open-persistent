@@ -18,6 +18,8 @@ export interface RunChecksOptions {
   readonly deadline: number
   /** Commands the user already denied; never re-asked. */
   readonly denied: readonly string[]
+  /** Upper bound for a single tool/check command (budget maxToolDurationMs). */
+  readonly maxToolDurationMs?: number
 }
 
 export interface RunChecksResult {
@@ -72,7 +74,11 @@ async function runCommandCheck(spec: CheckSpec, deps: CheckDeps, options: RunChe
     }
   }
 
-  const timeoutMs = Math.min(spec.timeoutMs ?? 300_000, Math.max(1_000, options.deadline - deps.clock.now()))
+  const budgetCap = options.maxToolDurationMs && options.maxToolDurationMs > 0 ? options.maxToolDurationMs : Number.POSITIVE_INFINITY
+  const timeoutMs = Math.max(
+    1,
+    Math.min(spec.timeoutMs ?? 300_000, budgetCap, Math.max(1_000, options.deadline - deps.clock.now())),
+  )
   let result
   try {
     result = await deps.commands.run({ command, cwd: deps.directory, timeoutMs })
@@ -187,10 +193,42 @@ export function failingChecks(results: readonly CheckResult[]): readonly CheckRe
 
 const SCRIPT_CHECKS: readonly { script: string; id: string; required: boolean }[] = [
   { script: "test", id: "test", required: true },
-  { script: "build", id: "build", required: true },
+  { script: "test:integration", id: "test:integration", required: true },
+  { script: "test:regression", id: "test:regression", required: true },
+  { script: "test:unit", id: "test:unit", required: false },
+  { script: "test:e2e", id: "test:e2e", required: false },
   { script: "typecheck", id: "typecheck", required: true },
-  { script: "lint", id: "lint", required: false },
+  { script: "lint", id: "lint", required: true },
+  { script: "build", id: "build", required: true },
 ]
+
+const PLACEHOLDER_PATTERN = /\b(TODO|FIXME|XXX|HACK|NotImplementedError|not implemented|coming soon|placeholder)\b/i
+
+/**
+ * Scan changed files for explicit unfinished-code markers. Missing files are ignored because
+ * the host's step event may mention a file that was later deleted or is outside the workspace.
+ */
+export async function detectPlaceholders(
+  fs: FileSystemPort,
+  directory: string,
+  files: readonly string[],
+): Promise<readonly string[]> {
+  const findings: string[] = []
+  for (const file of [...new Set(files)].slice(0, 60)) {
+    if (file.startsWith(".git/") || file.includes("node_modules/")) continue
+    const path = resolveWithin(directory, file)
+    if (!path) continue
+    const content = await fs.readFile(path, 200_000).catch(() => undefined)
+    if (!content) continue
+    const lines = content.split(/\r?\n/)
+    for (let index = 0; index < lines.length && findings.length < 20; index++) {
+      const line = lines[index]!
+      if (PLACEHOLDER_PATTERN.test(line)) findings.push(`${file}:${index + 1}: unfinished marker: ${line.trim().slice(0, 160)}`)
+    }
+    if (findings.length >= 20) break
+  }
+  return findings
+}
 
 /**
  * Infer deterministic checks from the workspace. Only well-known manifests are inspected and only

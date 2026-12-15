@@ -16,6 +16,7 @@ import {
   invalidateStaleCriteria,
   markSteeringDelivered,
   pendingSteering,
+  recordHistory,
   requiredCriteriaUnmet,
   setCriterionStatus,
   transition,
@@ -34,13 +35,36 @@ import {
 import { buildCheckpoint, renderGoalContext } from "../context/checkpoint.js"
 import { continuationPrompt, wakePrompt } from "../context/prompts.js"
 import { detectStagnation, type RoundEvidence, type ToolOutcome } from "../progress/stagnation.js"
-import { checksPassed, failingChecks, inferChecks, runChecks } from "../verification/checks.js"
+import { checksPassed, detectPlaceholders, failingChecks, inferChecks, runChecks } from "../verification/checks.js"
 import { requestVerdict } from "../verification/reviewer.js"
 import type { RunStore } from "../persistence/store.js"
 import type { RestScheduler } from "../scheduling/scheduler.js"
 import { boundaryKey, stateKey, type KeyedMutex } from "./lock.js"
 import { canTransition } from "./state-machine.js"
 import { hash } from "../progress/stagnation.js"
+import {
+  activateNextTask,
+  completeActiveTask,
+  completeAllTasks,
+  updatePlanFromReview,
+} from "../goals/planner.js"
+import {
+  addPendingEvent,
+  evaluateStopConditions,
+  markFeedbackProcessed,
+  markPendingEventsHandled,
+  recordAssumption,
+  recordDecision,
+  recordFailedApproach,
+  recordNotification,
+  recordVerificationResult,
+  scopeCreepFor,
+} from "../goals/manager.js"
+import { contextIsStale, refreshContext } from "../memory/compaction.js"
+import { evaluateImprovement } from "../verification/improvement.js"
+import { circuitAfterSuccess, circuitBlocks, refreshCircuit, retrySuccess } from "../resources/retries.js"
+import { sanitizeExternalData } from "../security/sanitization.js"
+import { resolveWithin as resolveWithinPath } from "./paths.js"
 
 /** Per-run in-memory state. Nothing here is authoritative: the contract is. */
 export interface RunRuntime {
@@ -85,6 +109,8 @@ export function newRuntime(runID: string): RunRuntime {
 export interface BoundaryInput {
   readonly sessionID: string
   readonly background: readonly BackgroundWork[]
+  /** Run deterministic checks even when nothing changed (user-triggered verification). */
+  readonly forceVerification?: boolean
 }
 
 export type BoundaryAction =
@@ -123,13 +149,17 @@ export interface ContinuationDeps {
   readonly leaseMs: number
   readonly mutex: KeyedMutex
   readonly log: (message: string, data?: Record<string, unknown>) => void
+  /** True while a user control mutation is being written for this run. */
+  readonly controlPending?: (runID: string) => boolean
+  /** Wait for an in-flight user control mutation to settle before making an admission decision. */
+  readonly settleControl?: (runID: string) => Promise<void>
 }
 
 /** Key of the durable instruction entry that keeps the goal outside the conversation context. */
 export const INSTRUCTION_KEY = "persistent-goal"
 
 /** States a wake event may resume from. */
-const WAKEABLE = new Set(["RESTING", "WAITING_FOR_APPROVAL", "WAITING_FOR_INPUT"])
+const WAKEABLE = new Set(["RESTING", "WAITING_FOR_APPROVAL", "WAITING_FOR_USER"])
 
 interface GateOk {
   readonly kind: "ok"
@@ -179,6 +209,83 @@ export class ContinuationEngine {
     return this.deps.mutex.run(boundaryKey(contract.runID), () => this.boundary(input, owned, runtime))
   }
 
+  /** Run deterministic checks for a parked run without admitting any model work. */
+  async runManualVerification(runID: string): Promise<BoundaryOutcome> {
+    return this.deps.mutex.run(boundaryKey(runID), async () => {
+      const { host, store, clock } = this.deps
+      let contract = await store.get(runID)
+      if (!contract) return { action: "none", reason: "run not found", modelCalls: 0 }
+      if (TERMINAL_STATES.includes(contract.state))
+        return { action: "none", reason: `run is ${contract.state}`, contract, modelCalls: 0 }
+      const owned = await this.ensureOwnership(contract)
+      if (!owned) return { action: "none", reason: "the lease is owned by another live process", contract, modelCalls: 0 }
+      contract = owned
+      const runtime = this.deps.runtime(runID)
+      const now = clock.now()
+      const info = await host.sessionInfo(contract.sessionID)
+      if (info) contract = await this.accountUsage(contract, runtime, now, info)
+      const workspace = await host.workspace()
+      const specs = await this.checkSpecs(contract, runtime, workspace.fingerprint)
+      const outcome = await runChecks(
+        specs,
+        { host, fs: this.deps.fs, commands: this.deps.commands, clock, directory: contract.directory },
+        { sessionID: contract.sessionID, deadline: now + contract.verification.timeoutMs, denied: contract.deniedCommands, maxToolDurationMs: contract.budgets.maxToolDurationMs },
+      )
+      const checks = outcome.results
+      const deterministicFail = checks.length > 0 && !checksPassed(checks)
+      const evidence: RoundEvidence = {
+        toolOutcomes: [...runtime.tools],
+        checkResults: checks,
+        changedFiles: [...runtime.files],
+        workspaceFingerprint: workspace.fingerprint,
+        resolvedErrors: [...runtime.resolvedErrors],
+        newFindings: [...runtime.findings],
+      }
+      let next: GoalContract = {
+        ...contract,
+        deniedCommands: outcome.denied,
+      }
+      const outstanding = requiredCriteriaUnmet(next).map((criterion) => `${criterion.id}: ${criterion.text}`)
+      if (deterministicFail) {
+        next = {
+          ...next,
+          tasks: updatePlanFromReview(next.plan, next.tasks, undefined, next.objective.revision, now, {
+            regression: failingChecks(checks).map((check) => check.id).join(", "),
+          }).tasks,
+        }
+      }
+      const finalised = await this.finalise(next, evidence, checks, now, outstanding, deterministicFail ? failingChecks(checks).map((check) => check.id) : [], undefined, {
+        passed: !deterministicFail,
+        pending: true,
+      })
+      const finalContract = recordHistory(finalised.contract, {
+        kind: "verification",
+        message:
+          checks.length === 0
+            ? "manual verification: no deterministic checks configured"
+            : deterministicFail
+              ? `manual verification failed: ${failingChecks(checks).map((check) => `${check.id}=${check.status}`).join(", ")}`
+              : `manual verification passed (${checks.length} check(s))`,
+        data: { manual: true },
+      }, now)
+      const stored = await this.persist(contract, finalContract)
+      if (!stored) return { action: "none", reason: "another writer changed the run", contract, modelCalls: 0 }
+      await this.commitCheckpoint(stored, finalised.checkpoint)
+      return {
+        action: "none",
+        reason:
+          checks.length === 0
+            ? "No deterministic checks are configured for this run."
+            : deterministicFail
+              ? `Verification failed: ${failingChecks(checks).map((check) => `${check.id}=${check.status}`).join(", ")}.`
+              : `Verification passed (${checks.length} check(s)).`,
+        contract: stored,
+        checks,
+        modelCalls: 0,
+      }
+    })
+  }
+
   private async boundary(input: BoundaryInput, loaded: GoalContract, runtime: RunRuntime): Promise<BoundaryOutcome> {
     const { host, clock } = this.deps
     const now = clock.now()
@@ -197,12 +304,29 @@ export class ContinuationEngine {
       return { action: "cancelled", reason: "the session no longer exists", contract: cancelled, modelCalls: 0 }
     }
 
+    // 1b. User-defined deterministic stopping conditions.
+    const stopEvaluation = await evaluateStopConditions(current, now, async (path) => {
+      const resolved = resolveWithinPath(current.directory, path)
+      return resolved ? this.deps.fs.exists(resolved) : false
+    })
+    if (stopEvaluation.stopCondition) {
+      const reason = `stopping condition reached: ${stopEvaluation.reason}`
+      const stopped = withStop(transition(bumpControl(current, now), "PAUSED", reason, now), {
+        code: "stop_condition",
+        message: reason,
+        at: now,
+      })
+      const stored = await this.persist(loaded, stopped)
+      this.deps.scheduler.disarm(current.runID)
+      return { action: "paused", reason, contract: stored ?? stopped, modelCalls: 0 }
+    }
+
     // 2. Usage and budgets.
     current = await this.accountUsage(current, runtime, now, info)
     const budget = evaluateBudgets(current.budgets, current.usage, current.iteration, current.consecutiveFailures)
     if (budget.exhausted) {
       const message = budget.reasons.join("; ")
-      const next = withStop(transition(current, "BUDGET_EXHAUSTED", `budget exhausted: ${message}`, now), {
+      const next = withStop(transition(current, "PAUSED", `budget exhausted: ${message}`, now), {
         code: "budget_exhausted",
         message,
         at: now,
@@ -211,7 +335,12 @@ export class ContinuationEngine {
       this.deps.scheduler.disarm(current.runID)
       return { action: "budget", reason: message, contract: stored ?? next, modelCalls: 0 }
     }
-    if (budget.warning) this.deps.log("budget warning", { runID: current.runID, reasons: budget.reasons })
+    if (budget.warning) {
+      this.deps.log("budget warning", { runID: current.runID, reasons: budget.reasons })
+      if (current.notifications.every((item) => item.message !== budget.reasons.join("; "))) {
+        current = recordNotification(current, "warning", `Budget warning: ${budget.reasons.join("; ")}`, now)
+      }
+    }
 
     // Repeated failed verification is not a spent budget: it means the approach is not working.
     if (current.budgets.maxConsecutiveFailures > 0 && current.consecutiveFailures >= current.budgets.maxConsecutiveFailures) {
@@ -255,7 +384,7 @@ export class ContinuationEngine {
         requests: permissions.map((permission) => permission.requestID),
       })
       const next: GoalContract = {
-        ...moved,
+        ...recordNotification(moved, "permission", `${permissions.length} permission request(s) need your approval`, now),
         approvals: permissions.map((permission) => ({
           requestID: permission.requestID,
           action: permission.action,
@@ -268,7 +397,7 @@ export class ContinuationEngine {
     }
     const forms = await host.pendingForms(input.sessionID)
     if (forms > 0) {
-      const next = transition(current, "WAITING_FOR_INPUT", `${forms} form(s) awaiting an answer`, now)
+      const next = transition(current, "WAITING_FOR_USER", `${forms} form(s) awaiting an answer`, now)
       const stored = await this.persist(loaded, next)
       return { action: "waiting-input", reason: "a form is awaiting an answer", contract: stored ?? next, modelCalls: 0 }
     }
@@ -291,25 +420,36 @@ export class ContinuationEngine {
     }
     runtime.waitingSince = undefined
 
-    // 7. Evidence: only agent-attributable files count as progress.
+    // 6b. Evidence: only agent-attributable files count as progress.
     const workspace = await host.workspace()
     const contentAware = workspace.fingerprintKind === "content"
+    if (contextIsStale(current, workspace.fingerprint)) {
+      current = recordHistory(current, {
+        kind: "log",
+        message: "stale persistent context detected; refreshing durable goal context",
+        data: { previousFingerprint: current.contextFingerprint ?? null },
+      }, now)
+    }
     if (contentAware) {
       // A `met` criterion is evidence about specific file content, not a permanent claim.
       current = invalidateStaleCriteria(current, workspace.fingerprint, true, now)
     } else {
       current = invalidateStaleCriteria(current, workspace.fingerprint, false, now)
     }
+    const changedForInspection = [...new Set([...runtime.files, ...workspace.changedFiles])]
+    const incompleteFindings = contentAware
+      ? await detectPlaceholders(this.deps.fs, current.directory, changedForInspection)
+      : []
     const evidence: RoundEvidence = {
       toolOutcomes: [...runtime.tools],
       checkResults: [],
       changedFiles: [...runtime.files],
       workspaceFingerprint: workspace.fingerprint,
       resolvedErrors: [...runtime.resolvedErrors],
-      newFindings: [...runtime.findings],
+      newFindings: [...runtime.findings, ...incompleteFindings.map((finding) => `unfinished: ${finding}`)],
     }
 
-    // 8. Deterministic verification.
+    // 7. Deterministic verification (state transition recorded in history).
     let modelCalls = 0
     let checks: readonly CheckResult[] = []
     let verdict: ReviewerVerdict | undefined
@@ -319,12 +459,12 @@ export class ContinuationEngine {
     if (!(await this.stillAdmissible(loaded)))
       return { action: "none", reason: "the run changed while this boundary was being evaluated", contract: current, modelCalls: 0 }
 
+    if (current.state !== "VERIFYING") current = transition(current, "VERIFYING", "boundary verification round", now)
     const noTools = evidence.toolOutcomes.length === 0
-    const workspaceChanged = !contentAware || runtime.lastVerifiedFingerprint !== workspace.fingerprint
-    const shouldVerify =
-      current.verification.enabled &&
-      specs.length > 0 &&
-      (current.verification.runEveryBoundary || noTools || workspaceChanged)
+    // Deterministic checks always run before a decision. They are the primary completion gate and
+    // must never be skipped just because a round happened to leave the workspace fingerprint equal
+    // (for example when a failed command rewrites the same file).
+    const shouldVerify = current.verification.enabled && specs.length > 0
 
     if (shouldVerify) {
       const outcome = await runChecks(
@@ -334,6 +474,7 @@ export class ContinuationEngine {
           sessionID: input.sessionID,
           deadline: clock.now() + current.verification.timeoutMs,
           denied: current.deniedCommands,
+          maxToolDurationMs: current.budgets.maxToolDurationMs,
         },
       )
       checks = outcome.results
@@ -342,8 +483,35 @@ export class ContinuationEngine {
     }
 
     const deterministicFail = checks.length > 0 && !checksPassed(checks)
+    const stopCommands = current.stopConditions.filter((condition): condition is Extract<typeof condition, { kind: "command" }> => condition.kind === "command")
+    if (stopCommands.length > 0) {
+      const stopSpecs: CheckSpec[] = stopCommands.map((condition) => ({
+        id: condition.id,
+        kind: "command" as const,
+        target: condition.command,
+        required: true,
+      }))
+      const stopOutcome = await runChecks(
+        stopSpecs,
+        { host, fs: this.deps.fs, commands: this.deps.commands, clock, directory: current.directory },
+        { sessionID: input.sessionID, deadline: clock.now() + current.verification.timeoutMs, denied: current.deniedCommands, maxToolDurationMs: current.budgets.maxToolDurationMs },
+      )
+      const matched = stopOutcome.results.find((result) => result.status === "pass")
+      if (matched) {
+        const condition = stopCommands.find((item) => item.id === matched.id)!
+        const reason = `stopping condition reached: ${condition.reason}`
+        const stopped = withStop(transition(bumpControl(current, now), "PAUSED", reason, now), {
+          code: "stop_condition",
+          message: reason,
+          at: now,
+        })
+        const stored = await this.persist(loaded, stopped)
+        this.deps.scheduler.disarm(current.runID)
+        return { action: "paused", reason, contract: stored ?? stopped, modelCalls: 0 }
+      }
+    }
 
-    // 9. Reviewer, only when the deterministic checks do not already decide the outcome.
+    // 8. Reviewer, only when the deterministic checks do not already decide the outcome.
     const needsReviewer =
       current.verification.enabled &&
       !deterministicFail &&
@@ -353,12 +521,14 @@ export class ContinuationEngine {
         verdictIsStale(current.verdict, current, workspace.fingerprint, contentAware))
 
     if (needsReviewer) {
+      current = transition(current, "REVIEWING", "independent review round", now)
       const outcome = await requestVerdict(host, {
         contract: current,
         evidence: { ...evidence, checkResults: checks },
         checks,
         workspaceFingerprint: workspace.fingerprint,
         now,
+        sleep: (ms) => clock.sleep(ms),
       })
       modelCalls += outcome.attempts
       current = { ...current, usage: reviewerUsage(current, outcome) }
@@ -370,9 +540,22 @@ export class ContinuationEngine {
         return { action: "paused", reason: message, contract: stored ?? next, modelCalls }
       }
       verdict = outcome.verdict
+      for (const assumption of verdict.assumptions ?? []) current = recordAssumption(current, assumption, "model", now)
+      const planned = updatePlanFromReview(current.plan, current.tasks, verdict, current.objective.revision, now)
+      current = { ...current, tasks: planned.tasks, plan: planned.plan }
+      const creep = scopeCreepFor(loaded, current)
+      for (const finding of creep.slice(0, 5)) {
+        current = recordNotification(current, "warning", `Possible scope creep: ${finding}`, now)
+        current = recordHistory(current, { kind: "goal", message: `scope creep warning: ${finding}`, data: { finding } }, now)
+      }
+    } else if (deterministicFail) {
+      const regression = updatePlanFromReview(current.plan, current.tasks, undefined, current.objective.revision, now, {
+        regression: failingChecks(checks).map((check) => check.id).join(", "),
+      })
+      current = { ...current, tasks: regression.tasks, plan: regression.plan }
     }
 
-    // 10. Stagnation.
+    // 9. Stagnation and failed-approach memory.
     const stagnation = detectStagnation(
       current.progress,
       { ...evidence, checkResults: checks, ...(verdict ? { verdict } : {}) },
@@ -380,43 +563,83 @@ export class ContinuationEngine {
       { maxStalledIterations: current.budgets.maxStalledIterations, maxStrategyAttempts: 2 },
     )
     current = { ...current, progress: stagnation.next }
+    const activeTask = current.tasks.find((task) => task.id === current.plan.activeTaskID)
+    if (stagnation.stalled || deterministicFail) {
+      const reason = deterministicFail
+        ? `verification failed: ${failingChecks(checks).map((check) => check.id).join(", ")}`
+        : stagnation.reasons.join("; ")
+      const approach = activeTask?.title ?? verdict?.nextActions[0] ?? `iteration ${current.iteration + 1}`
+      current = recordFailedApproach(current, approach, reason, hash(`${approach}|${reason}`), now)
+    }
 
     const outstanding = requiredCriteriaUnmet(current).map((criterion) => `${criterion.id}: ${criterion.text}`)
     const blockers = deterministicFail ? failingChecks(checks).map((check) => `${check.id} ${check.status}`) : []
     const decision = this.decideFromVerdict(verdict, checks)
+    let refinement: { readonly improvements: readonly string[]; readonly reason: string } | undefined
 
-    // 11. Terminal and parked decisions.
+    // 10. Terminal, reviewing, refining and parked decisions.
     if (decision.kind === "complete") {
       const unmet = requiredCriteriaUnmet(current)
-      if (unmet.length === 0 && !deterministicFail) {
+      if (unmet.length === 0 && !deterministicFail && incompleteFindings.length === 0) {
         const met = this.markCriteriaMet(current, verdict, checks, now, workspace.fingerprint)
-        const completed = withStop(
-          transition(met, "COMPLETED", verdict?.reason ?? "all required criteria verified", now),
-          { code: "completed", message: verdict?.reason ?? "all required criteria verified", at: now },
-        )
-        return this.commitDecision(completed, evidence, checks, now, outstanding, blockers, runtime, loaded, verdict, {
-          action: "completed",
-          reason: verdict?.reason ?? "verified complete",
-          modelCalls,
+        const improvement = evaluateImprovement(current.improvement, {
+          verdict: verdict!,
+          maxIterations: current.budgets.maxImprovementIterations,
+          currentFingerprint: `${workspace.fingerprint}:${current.iteration}`,
         })
+        let next = { ...met, improvement: improvement.state }
+        if (improvement.refine) {
+          next = recordDecision(next, `refining: ${improvement.reason}`, "system", now, improvement.improvements.join("; "))
+          current = transition(next, "REFINING", `refinement round: ${improvement.reason}`, now)
+          refinement = { improvements: improvement.improvements, reason: improvement.reason }
+        } else {
+          if (improvement.revertRecommended) {
+            next = recordFailedApproach(
+              next,
+              improvement.improvements.join("; ") || "latest refinement",
+              improvement.reason,
+              hash(`improvement:${workspace.fingerprint}`),
+              now,
+            )
+          }
+          next = recordDecision(next, verdict?.reason ?? "all required criteria verified", "system", now, improvement.reason)
+          next = {
+            ...next,
+            tasks: completeAllTasks(next.tasks, now, verdict?.evidence.join("; ") || "verified complete", workspace.fingerprint),
+            plan: { ...next.plan, activeTaskID: undefined, updatedAt: now },
+          }
+          const completed = withStop(
+            transition(next, "COMPLETED", verdict?.reason ?? "all required criteria verified", now),
+            { code: "completed", message: verdict?.reason ?? "all required criteria verified", at: now },
+          )
+          return this.commitDecision(completed, evidence, checks, now, outstanding, blockers, runtime, loaded, verdict, {
+            action: "completed",
+            reason: verdict?.reason ?? "verified complete",
+            modelCalls,
+          })
+        }
       }
       // The reviewer said complete but the host cannot support it: keep working.
-      if (verdict)
+      if (!refinement && verdict)
         verdict = {
           ...verdict,
           decision: "CONTINUE",
-          reason: `${verdict.reason} (host: ${unmet.length} required criteria unmet${deterministicFail ? ", required checks failing" : ""})`,
+          reason: `${verdict.reason} (host: ${unmet.length} required criteria unmet${deterministicFail ? ", required checks failing" : ""}${incompleteFindings.length > 0 ? `, ${incompleteFindings.length} placeholder/unfinished marker(s) found` : ""})`,
         }
     }
 
     if (decision.kind === "blocked" || decision.kind === "needs-input" || decision.kind === "needs-approval") {
       const state =
-        decision.kind === "blocked" ? "BLOCKED" : decision.kind === "needs-input" ? "WAITING_FOR_INPUT" : "WAITING_FOR_APPROVAL"
-      const next = withStop(transition(current, state, decision.reason, now), {
-        code: decision.kind === "blocked" ? "blocked" : "paused",
-        message: decision.reason,
-        at: now,
-      })
+        decision.kind === "blocked" ? "BLOCKED" : decision.kind === "needs-input" ? "WAITING_FOR_USER" : "WAITING_FOR_APPROVAL"
+      const withDecision = recordDecision(current, decision.reason, verdict ? "model" : "system", now)
+      const next = withStop(
+        recordNotification(transition(withDecision, state, decision.reason, now), notificationKind(state), decision.reason, now),
+        {
+          code: decision.kind === "blocked" ? "blocked" : "paused",
+          message: decision.reason,
+          at: now,
+        },
+      )
       this.deps.scheduler.disarm(current.runID)
       return this.commitDecision(next, evidence, checks, now, outstanding, [...blockers, decision.reason], runtime, loaded, verdict, {
         action: decision.kind === "blocked" ? "blocked" : decision.kind === "needs-input" ? "waiting-input" : "waiting-approval",
@@ -425,7 +648,7 @@ export class ContinuationEngine {
       })
     }
 
-    if (decision.kind === "rest") {
+    if (decision.kind === "rest" && !refinement) {
       const waits = this.restConditions(current, decision.reason, now)
       const next = withStop(transition({ ...current, waits }, "RESTING", decision.reason, now), {
         code: "paused",
@@ -447,7 +670,7 @@ export class ContinuationEngine {
       return outcome
     }
 
-    if (stagnation.stalled && stagnation.strategy === "pause") {
+    if (stagnation.stalled && stagnation.strategy === "pause" && !refinement) {
       const reason = `no meaningful progress: ${stagnation.reasons.join("; ")}`
       const next = withStop(transition(current, "PAUSED", reason, now), { code: "stagnated", message: reason, at: now })
       this.deps.scheduler.disarm(current.runID)
@@ -458,53 +681,86 @@ export class ContinuationEngine {
       })
     }
 
-    // 12. Continue: persist the decision first, then admit exactly one continuation.
+    // 11. Continue: persist the decision first, then admit exactly one continuation.
     if (!(await this.stillAdmissible(loaded)))
       return { action: "none", reason: "the run changed while this boundary was being evaluated", contract: current, modelCalls }
     const feedback: string[] = []
+    if (refinement) {
+      feedback.push(`Refinement: ${refinement.reason}`)
+      for (const item of refinement.improvements.slice(0, 5)) feedback.push(`Improve: ${item}`)
+    }
     if (verdict) {
       feedback.push(`Reviewer: ${verdict.reason}`)
       for (const action of verdict.nextActions.slice(0, 5)) feedback.push(`Next: ${action}`)
       for (const item of verdict.unresolved.slice(0, 5)) feedback.push(`Unresolved: ${item}`)
     }
     for (const check of failingChecks(checks).slice(0, 5)) feedback.push(`Check ${check.id} ${check.status}: ${check.summary}`)
-    for (const note of pendingSteering(current)) feedback.push(`User steering: ${note.text}`)
+    const prioritySteering = pendingSteering(current).filter((note) => note.priority === "priority")
+    const normalSteering = pendingSteering(current).filter((note) => note.priority !== "priority")
+    for (const note of [...prioritySteering, ...normalSteering]) feedback.push(`User steering: ${note.text}`)
 
-    const stalled = stagnation.stalled
+    const stalled = stagnation.stalled && !refinement
     const strategy =
       stalled && stagnation.strategy !== "none"
         ? { kind: stagnation.strategy as "alternative" | "reassess", reasons: stagnation.reasons }
         : undefined
 
+    // Advance the task graph: complete active work that produced evidence, then activate the next
+    // ready task (dependency-aware, priority ordered).
+    let plannedTasks = current.tasks
+    let plannedPlan = current.plan
+    if (!deterministicFail && (evidence.toolOutcomes.some((tool) => tool.ok) || evidence.changedFiles.length > 0)) {
+      const active = plannedTasks.find((task) => task.id === plannedPlan.activeTaskID)
+      if (active && active.status !== "completed") {
+        const completed = completeActiveTask(plannedPlan, plannedTasks, now, "observable progress this round", workspace.fingerprint)
+        plannedPlan = completed.plan
+        plannedTasks = completed.tasks
+      }
+    }
+    if (plannedTasks.length > 0) {
+      const activated = activateNextTask(plannedPlan, plannedTasks, now)
+      plannedPlan = activated.plan
+      plannedTasks = activated.tasks
+    }
+
     const iteration = current.iteration + 1
     const decided: GoalContract = {
       ...current,
       iteration,
+      tasks: plannedTasks,
+      plan: plannedPlan,
       stalledIterations: stalled ? current.stalledIterations + 1 : 0,
       strategyAttempts: stalled ? current.strategyAttempts + 1 : 0,
       consecutiveFailures: deterministicFail ? current.consecutiveFailures + 1 : 0,
+      retry: retrySuccess(current.retry),
+      circuit: circuitAfterSuccess(current.circuit),
       ...(verdict ? { verdict } : {}),
     }
-    const running = transition(decided, "RUNNING", `continuation ${iteration} admitted`, now, {
+    const executing = transition(decided, "EXECUTING", refinement ? `refinement ${current.improvement.iteration} admitted` : `continuation ${iteration} admitted`, now, {
       stalled,
       checks: checks.length,
       reviewed: verdict !== undefined,
+      refinement: refinement !== undefined,
     })
-    const withSteering = markSteeringDelivered(running, pendingSteering(current).map((note) => note.id), now)
-    const finalised = await this.finalise(withSteering, evidence, checks, now, outstanding, [], verdict)
+    const withSteering = markSteeringDelivered(executing, pendingSteering(current).map((note) => note.id), now)
+    const withFeedback = markFeedbackProcessed(withSteering, current.pendingFeedback.filter((note) => !note.processed).map((note) => note.id), now)
+    const finalised = await this.finalise(withFeedback, evidence, checks, now, outstanding, [], verdict, {
+      passed: !deterministicFail && (verdict?.decision !== "BLOCKED") && (verdict?.decision !== "NO_PROGRESS" || checksPassed(checks)),
+      pending: true,
+    })
     const persisted = await this.persist(loaded, finalised.contract)
     if (!persisted) {
       return { action: "none", reason: "another writer changed the run", contract: current, modelCalls }
     }
     await this.commitCheckpoint(persisted, finalised.checkpoint)
 
-    const opID = `${current.runID}:${iteration}:${persisted.controlEpoch}`
+    const opID = `${current.runID}:${refinement ? `refine:${current.improvement.iteration}` : iteration}:${persisted.controlEpoch}`
     const admission = await this.commitAdmission(persisted, runtime, {
       kind: "continue",
       opID,
       text: continuationPrompt(persisted, feedback, evidence, checks, strategy),
-      description: `Persistent run ${current.runID} · iteration ${iteration}`,
-      metadata: { source: "opencode-persistent", runID: current.runID, opID, iteration },
+      description: `Persistent run ${current.runID} · ${refinement ? "refinement" : `iteration ${iteration}`}`,
+      metadata: { source: "opencode-persistent", runID: current.runID, opID, iteration, refinement: refinement !== undefined },
     })
     if (admission.action !== "admitted") return { ...admission, modelCalls }
 
@@ -514,7 +770,7 @@ export class ContinuationEngine {
 
     return {
       action: "admitted",
-      reason: `continuation ${iteration} admitted`,
+      reason: refinement ? `refinement ${current.improvement.iteration} admitted` : `continuation ${iteration} admitted`,
       contract: admission.contract ?? persisted,
       ...(verdict ? { verdict } : {}),
       checks,
@@ -550,7 +806,7 @@ export class ContinuationEngine {
     if (options.userInput) {
       const next = transition(
         bumpControl({ ...contract, waits: [], approvals: [] }, now),
-        "RUNNING",
+        "EXECUTING",
         `woke: ${reason}`,
         now,
         { detail, userInput: true },
@@ -572,7 +828,23 @@ export class ContinuationEngine {
     const pending = await host.pendingInput(contract.sessionID)
     if (pending > 0) return { action: "none", reason: "input is already pending", contract, modelCalls: 0 }
 
-    const running = transition({ ...contract, waits: [], approvals: [] }, "RUNNING", `woke: ${reason}`, now, { detail })
+    const withEvent = addPendingEvent(
+      { ...contract, waits: [], approvals: [] },
+      { kind: "rest-expired", reason, detail: sanitizeExternalData(detail, 500), at: now },
+      now,
+    )
+    const woke = transition(
+      withEvent,
+      "EXECUTING",
+      `woke: ${reason}`,
+      now,
+      { detail: sanitizeExternalData(detail, 300) },
+    )
+    const running = recordHistory(woke, {
+      kind: "wake",
+      message: `woke from rest: ${reason}`,
+      data: { detail: sanitizeExternalData(detail, 300) },
+    }, now)
     const stored = await this.persist(contract, running)
     if (!stored) return { action: "none", reason: "another writer changed the run", contract, modelCalls: 0 }
     this.deps.scheduler.disarm(runID)
@@ -618,13 +890,13 @@ export class ContinuationEngine {
     contract = gate.contract
 
     let stored = contract
-    if (!ADMISSIBLE_STATES.includes(contract.state)) {
-      if (!canTransition(contract.state, "RUNNING"))
+    if (contract.state !== "EXECUTING") {
+      if (!canTransition(contract.state, "EXECUTING"))
         return { action: "none", reason: `cannot resume from ${contract.state}`, contract, modelCalls: 0 }
       const next = transition(
-        clearStop(bumpControl({ ...contract, waits: [], approvals: [] }, now)),
-        "RUNNING",
-        "resumed by the user",
+        clearStop(bumpControl({ ...contract, waits: [], approvals: [], enabled: true }, now)),
+        "EXECUTING",
+        contract.state === "RETRYING" ? "retry scheduled" : "resumed by the user",
         now,
       )
       const written = await this.persist(contract, next)
@@ -689,19 +961,36 @@ export class ContinuationEngine {
   ): Promise<GateOk | GateStop> {
     const { host, store } = this.deps
     let current = contract
+    const refreshedCircuit = refreshCircuit(current.circuit, now)
+    if (refreshedCircuit !== current.circuit) current = { ...current, circuit: refreshedCircuit }
+
+    if (circuitBlocks(current.circuit, now)) {
+      return {
+        kind: "stop",
+        outcome: {
+          action: "none",
+          reason: `circuit breaker is open until ${new Date(current.circuit.openUntil ?? now).toISOString()}`,
+          contract: current,
+          modelCalls: 0,
+        },
+      }
+    }
 
     if (!options.initial) {
       const budget = evaluateBudgets(current.budgets, current.usage, current.iteration, current.consecutiveFailures)
       if (budget.exhausted) {
         const message = budget.reasons.join("; ")
-        if (current.state === "BUDGET_EXHAUSTED")
+        if (current.state === "PAUSED" && current.stopReason?.code === "budget_exhausted")
           return { kind: "stop", outcome: { action: "budget", reason: message, contract: current, modelCalls: 0 } }
-        if (canTransition(current.state, "BUDGET_EXHAUSTED")) {
-          const next = withStop(transition(current, "BUDGET_EXHAUSTED", `budget exhausted: ${message}`, now), {
-            code: "budget_exhausted",
-            message,
-            at: now,
-          })
+        if (canTransition(current.state, "PAUSED")) {
+          const next = withStop(
+            recordNotification(transition(current, "PAUSED", `budget exhausted: ${message}`, now), "warning", `Budget exhausted: ${message}`, now),
+            {
+              code: "budget_exhausted",
+              message,
+              at: now,
+            },
+          )
           const stored = await this.persist(current, next)
           this.deps.scheduler.disarm(current.runID)
           return { kind: "stop", outcome: { action: "budget", reason: message, contract: stored ?? next, modelCalls: 0 } }
@@ -750,8 +1039,8 @@ export class ContinuationEngine {
     const forms = await host.pendingForms(current.sessionID)
     if (forms > 0) {
       const message = "a form is awaiting an answer"
-      if (canTransition(current.state, "WAITING_FOR_INPUT")) {
-        const next = transition(current, "WAITING_FOR_INPUT", `${forms} form(s) awaiting an answer`, now)
+      if (canTransition(current.state, "WAITING_FOR_USER")) {
+        const next = transition(current, "WAITING_FOR_USER", `${forms} form(s) awaiting an answer`, now)
         const stored = await this.persist(current, next)
         this.deps.scheduler.disarm(current.runID)
         return { kind: "stop", outcome: { action: "waiting-input", reason: message, contract: stored ?? next, modelCalls: 0 } }
@@ -790,7 +1079,10 @@ export class ContinuationEngine {
     verdict: ReviewerVerdict | undefined,
     outcome: Omit<BoundaryOutcome, "contract" | "verdict" | "checks"> & { modelCalls: number },
   ): Promise<BoundaryOutcome> {
-    const finalised = await this.finalise(next, evidence, checks, now, outstanding, blockers, verdict)
+    const finalised = await this.finalise(next, evidence, checks, now, outstanding, blockers, verdict, {
+      passed: checksPassed(checks) && verdict?.decision !== "BLOCKED" && verdict?.decision !== "NEEDS_INPUT" && verdict?.decision !== "NEEDS_APPROVAL",
+      pending: next.state !== "COMPLETED",
+    })
     const stored = await this.persist(expected, finalised.contract)
     if (!stored) {
       const latest = await this.deps.store.get(expected.runID)
@@ -969,13 +1261,53 @@ export class ContinuationEngine {
     now: number,
     outstanding: readonly string[],
     blockers: readonly string[],
-    verdict?: ReviewerVerdict,
+    verdict: ReviewerVerdict | undefined,
+    options: { readonly passed: boolean; readonly pending: boolean },
   ): Promise<{ contract: GoalContract; checkpoint: ReturnType<typeof buildCheckpoint> }> {
-    const checkpoint = buildCheckpoint({
+    const verificationEvidence = [
+      ...(verdict?.evidence ?? []),
+      ...checks.filter((check) => check.status === "pass").map((check) => `check ${check.id} passed`),
+    ].slice(0, 12)
+    let next = recordVerificationResult(
       contract,
+      {
+        kind: "boundary",
+        ...(evidence.workspaceFingerprint ? { workspaceFingerprint: evidence.workspaceFingerprint } : {}),
+        checks,
+        ...(verdict ? { verdict } : {}),
+        passed: options.passed,
+        evidence: verificationEvidence,
+      },
+      now,
+    )
+    next = markPendingEventsHandled(next, now)
+    next = refreshContext(next, evidence.workspaceFingerprint, now)
+    next = recordHistory(next, {
+      kind: "verification",
+      message: options.passed
+        ? `verification passed (${checks.length} check(s)${verdict ? `, reviewer ${verdict.decision}` : ""})`
+        : `verification not passed (${checks.filter((check) => check.required && check.status !== "pass").length} failing check(s))`,
+      data: { passed: options.passed, checks: checks.length },
+    }, now)
+    next = recordHistory(next, {
+      kind: "resource",
+      message: `resources: ${next.usage.totalTokens} tokens, cost ${next.usage.costKnown ? `$${next.usage.costUsd.toFixed(4)}` : "unknown"}, elapsed ${Math.round(next.usage.wallTimeMs / 1000)}s`,
+      data: {
+        totalTokens: next.usage.totalTokens,
+        inputTokens: next.usage.inputTokens,
+        outputTokens: next.usage.outputTokens,
+        reasoningTokens: next.usage.reasoningTokens,
+        costUsd: next.usage.costUsd,
+        costKnown: next.usage.costKnown,
+        wallTimeMs: next.usage.wallTimeMs,
+      },
+    }, now)
+    next = { ...next, updatedAt: now }
+    const checkpoint = buildCheckpoint({
+      contract: next,
       evidence: { ...evidence, checkResults: checks },
       now,
-      usage: contract.usage,
+      usage: next.usage,
       outstanding,
       nextActions: verdict?.nextActions ?? [],
       blockers,
@@ -983,7 +1315,7 @@ export class ContinuationEngine {
     })
     return {
       checkpoint,
-      contract: { ...contract, checkpoint, checkpointCount: contract.checkpointCount + 1, updatedAt: now },
+      contract: { ...next, checkpoint, checkpointCount: next.checkpointCount + 1, updatedAt: now },
     }
   }
 
@@ -1052,6 +1384,11 @@ export class ContinuationEngine {
    */
   private async commitAdmission(expected: GoalContract, runtime: RunRuntime, request: AdmitRequest): Promise<BoundaryOutcome> {
     const { store, clock } = this.deps
+    if (this.deps.controlPending?.(expected.runID)) {
+      await this.deps.settleControl?.(expected.runID)
+      if (this.deps.controlPending?.(expected.runID))
+        return { action: "none", reason: "a user control action is in progress", contract: expected, modelCalls: 0 }
+    }
     const pre = await store.get(expected.runID)
     if (!pre || !sameFence(pre, expected) || !ADMISSIBLE_STATES.includes(pre.state)) {
       return { action: "none", reason: "the admission fence was invalidated", contract: pre ?? expected, modelCalls: 0 }
@@ -1168,8 +1505,13 @@ export class ContinuationEngine {
 
   /** Re-read the durable contract and confirm nobody changed it since we loaded it. */
   private async stillAdmissible(contract: GoalContract): Promise<boolean> {
+    if (this.deps.controlPending?.(contract.runID)) {
+      await this.deps.settleControl?.(contract.runID)
+      if (this.deps.controlPending?.(contract.runID)) return false
+    }
     const latest = await this.deps.store.get(contract.runID)
     if (!latest) return false
+    if (this.deps.controlPending?.(contract.runID)) return false
     return (
       latest.updatedAt === contract.updatedAt &&
       latest.state === contract.state &&
@@ -1198,6 +1540,23 @@ function fenceDetail(contract: GoalContract): Record<string, unknown> {
     controlEpoch: contract.controlEpoch,
     leaseEpoch: contract.lease.epoch,
     state: contract.state,
+  }
+}
+
+function notificationKind(state: GoalContract["state"]): "blocker" | "permission" | "completion" | "failure" | "warning" | "info" {
+  switch (state) {
+    case "BLOCKED":
+      return "blocker"
+    case "WAITING_FOR_APPROVAL":
+      return "permission"
+    case "WAITING_FOR_USER":
+      return "info"
+    case "COMPLETED":
+      return "completion"
+    case "FAILED":
+      return "failure"
+    default:
+      return "info"
   }
 }
 

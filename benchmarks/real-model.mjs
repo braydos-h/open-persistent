@@ -155,7 +155,7 @@ try {
     await persistentCommand(client, session.id, `${OBJECTIVE}. --check "${VERIFY}" --max-iterations 12`)
     const run = await waitFor(async () => {
       const state = await runState(client, session.id)
-      return state && ["COMPLETED", "FAILED", "BUDGET_EXHAUSTED", "CANCELLED", "BLOCKED", "PAUSED"].includes(state.state)
+      return state && ["COMPLETED", "FAILED", "PAUSED", "CANCELLED", "BLOCKED", "PAUSED"].includes(state.state)
         ? state
         : undefined
     }, TIMEOUT)

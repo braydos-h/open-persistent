@@ -40,7 +40,7 @@ try {
     await command(client, session.id, `Create COMPLETED.txt --check "${fileCheckCommand("COMPLETED.txt")}" --max-iterations 8`)
     const run = await waitFor(async () => {
       const state = await runState(client, session.id)
-      return state && ["COMPLETED", "FAILED", "BUDGET_EXHAUSTED", "CANCELLED", "BLOCKED"].includes(state.state) ? state : undefined
+      return state && ["COMPLETED", "FAILED", "PAUSED", "CANCELLED", "BLOCKED"].includes(state.state) ? state : undefined
     }, 90_000)
     results.completion = {
       state: run.state,
@@ -79,7 +79,7 @@ try {
   {
     const session = await newSession(client)
     await command(client, session.id, `Create CANCELLED.txt --check "${fileCheckCommand("CANCELLED.txt")}" --max-iterations 50`)
-    await waitFor(async () => (await runState(client, session.id))?.state === "RUNNING", 15_000)
+    await waitFor(async () => (await runState(client, session.id))?.state === "EXECUTING", 15_000)
     await command(client, session.id, "pause")
     const paused = await waitFor(async () => {
       const state = await runState(client, session.id)
@@ -89,7 +89,7 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 2_000))
     const stable = provider.count
     await command(client, session.id, "resume")
-    await waitFor(async () => (await runState(client, session.id))?.state === "RUNNING", 15_000)
+    await waitFor(async () => (await runState(client, session.id))?.state === "EXECUTING", 15_000)
     await command(client, session.id, "cancel")
     const cancelled = await waitFor(async () => {
       const state = await runState(client, session.id)
@@ -106,11 +106,41 @@ try {
     }
   }
 
+  // --- Scenario C2: on/off/reset controls without restart ---------------------------------
+  {
+    const session = await newSession(client)
+    await command(client, session.id, "Monitor the deployment --rest time:10m")
+    await waitFor(async () => (await runState(client, session.id))?.state === "RESTING", 15_000)
+    await command(client, session.id, "off")
+    const disabled = await waitFor(async () => {
+      const state = await runState(client, session.id)
+      return state?.state === "DISABLED" ? state : undefined
+    }, 15_000)
+    let refusedAfterOff = false
+    try {
+      await command(client, session.id, "another objective")
+    } catch (error) {
+      refusedAfterOff = /disabled|already/i.test(String(error))
+    }
+    await command(client, session.id, "on")
+    await waitFor(async () => (await runState(client, session.id))?.state === "EXECUTING", 15_000)
+    await command(client, session.id, "reset")
+    const afterReset = await waitFor(async () => {
+      const state = await runState(client, session.id)
+      return state === null || state === undefined ? true : undefined
+    }, 15_000)
+    results.extendedControls = {
+      disabled: disabled.state,
+      refusedAfterOff,
+      resetCleared: Boolean(afterReset),
+    }
+  }
+
   // --- Scenario D: native goal conflict ---------------------------------------------------
   {
     const session = await newSession(client)
     await command(client, session.id, `Create CONFLICT.txt --check "${fileCheckCommand("CONFLICT.txt")}"`)
-    await waitFor(async () => (await runState(client, session.id))?.state === "RUNNING", 15_000)
+    await waitFor(async () => (await runState(client, session.id))?.state === "EXECUTING", 15_000)
     await client.session.command({ sessionID: session.id, name: "goal", text: "native goal objective" })
     const paused = await waitFor(async () => {
       const state = await runState(client, session.id)
@@ -146,7 +176,7 @@ try {
     )
     const run = await waitFor(async () => {
       const state = await runState(client, session.id)
-      return state && ["COMPLETED", "FAILED", "BUDGET_EXHAUSTED", "CANCELLED", "BLOCKED"].includes(state.state) ? state : undefined
+      return state && ["COMPLETED", "FAILED", "PAUSED", "CANCELLED", "BLOCKED"].includes(state.state) ? state : undefined
     }, 90_000)
     results.multiIteration = {
       state: run.state,
@@ -168,14 +198,14 @@ try {
     )
     await waitFor(async () => {
       const state = await runState(client, session.id)
-      return state?.state === "RUNNING" && state.iteration >= 1 ? state : undefined
+      return state?.state === "EXECUTING" && state.iteration >= 1 ? state : undefined
     }, 30_000)
     // Compact after at least one continuation, so the objective must survive a real compaction
     // between turns rather than being compacted before any work started.
     await client.session.compact({ sessionID: session.id })
     const run = await waitFor(async () => {
       const state = await runState(client, session.id)
-      return state && ["COMPLETED", "FAILED", "BUDGET_EXHAUSTED", "CANCELLED", "BLOCKED"].includes(state.state) ? state : undefined
+      return state && ["COMPLETED", "FAILED", "PAUSED", "CANCELLED", "BLOCKED"].includes(state.state) ? state : undefined
     }, 90_000)
     results.compaction = {
       state: run.state,
@@ -195,7 +225,7 @@ try {
     )
     const run = await waitFor(async () => {
       const state = await runState(client, session.id)
-      return state && ["FAILED", "PAUSED", "BUDGET_EXHAUSTED", "COMPLETED", "CANCELLED", "BLOCKED"].includes(state.state) ? state : undefined
+      return state && ["FAILED", "PAUSED", "PAUSED", "COMPLETED", "CANCELLED", "BLOCKED"].includes(state.state) ? state : undefined
     }, 90_000)
     results.failedVerification = {
       state: run.state,
@@ -211,7 +241,7 @@ try {
     await command(client, session.id, `Fail the provider MOCK_PROVIDER_FAIL --check "${fileCheckCommand("NEVER.txt")}" --max-iterations 4`)
     const run = await waitFor(async () => {
       const state = await runState(client, session.id)
-      return state && ["FAILED", "PAUSED", "BUDGET_EXHAUSTED", "COMPLETED", "CANCELLED"].includes(state.state) ? state : undefined
+      return state && ["FAILED", "PAUSED", "PAUSED", "COMPLETED", "CANCELLED"].includes(state.state) ? state : undefined
     }, 90_000)
     results.providerFailure = {
       state: run.state,
@@ -239,7 +269,7 @@ try {
       )
       const run = await waitFor(async () => {
         const state = await runState(denied.client, session.id)
-        return state && ["FAILED", "BUDGET_EXHAUSTED", "COMPLETED", "CANCELLED", "BLOCKED", "PAUSED"].includes(state.state) ? state : undefined
+        return state && ["FAILED", "PAUSED", "COMPLETED", "CANCELLED", "BLOCKED", "PAUSED"].includes(state.state) ? state : undefined
       }, 90_000)
       results.permissionDenied = {
         state: run.state,
@@ -263,7 +293,7 @@ try {
       session.id,
       `Create the three step markers MOCK_MULTI --check "${fileCheckCommand("STEP3.txt")}" --auto-resume --max-iterations 8`,
     )
-    await waitFor(async () => (await runState(client, session.id))?.state === "RUNNING", 20_000)
+    await waitFor(async () => (await runState(client, session.id))?.state === "EXECUTING", 20_000)
     await waitFor(async () => provider.count > beforeStart, 20_000)
     const beforeKill = provider.count
     killServer(server.child)
@@ -274,7 +304,7 @@ try {
     const restarted = server.client
     const run = await waitFor(async () => {
       const state = await runState(restarted, session.id)
-      return state && ["COMPLETED", "FAILED", "BUDGET_EXHAUSTED", "CANCELLED", "BLOCKED", "PAUSED"].includes(state.state) ? state : undefined
+      return state && ["COMPLETED", "FAILED", "PAUSED", "CANCELLED", "BLOCKED", "PAUSED"].includes(state.state) ? state : undefined
     }, 90_000)
     results.restart = {
       state: run.state,
