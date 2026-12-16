@@ -44,6 +44,11 @@ describe("integration: real OpenCode with a deterministic mock provider", () => 
     const result = JSON.parse(stdout) as Record<string, any>
     if (result.error) throw new Error(`${result.error}\n${result.serverLog ?? ""}`)
 
+    expect(result.completion.objective).toBe("Create COMPLETED.txt for the user's task")
+    expect(result.completion.configuredChecks).toEqual([
+      expect.objectContaining({ target: expect.stringContaining('"COMPLETED.txt"'), required: true }),
+    ])
+    expect(result.completion.maxIterations).toBe(8)
     expect(result.completion.state).toBe("COMPLETED")
     expect(result.completion.checks.join(" ")).toMatch(/pass/)
     expect(result.completion.stop).toBe("completed")

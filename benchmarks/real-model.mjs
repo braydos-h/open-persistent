@@ -31,10 +31,12 @@ const REPEATS = Math.max(1, Number(process.env.REAL_BENCH_REPEATS ?? "1") || 1)
 const TIMEOUT = Math.max(30_000, Number(process.env.REAL_BENCH_TIMEOUT_MS ?? "600000") || 600_000)
 const RALPH_TURNS = Math.max(1, Number(process.env.REAL_BENCH_RALPH_TURNS ?? "5") || 5)
 
-if (!MODEL) {
-  console.error("REAL_MODEL is required (for example REAL_MODEL=openai/gpt-5).")
+const modelSeparator = MODEL?.indexOf("/") ?? -1
+if (!MODEL || modelSeparator <= 0 || modelSeparator === MODEL.length - 1) {
+  console.error("REAL_MODEL must be provider/model (for example REAL_MODEL=openai/gpt-5).")
   process.exit(2)
 }
+const sessionModel = { providerID: MODEL.slice(0, modelSeparator), id: MODEL.slice(modelSeparator + 1) }
 if (!existsSync(OPENCODE_BIN)) {
   console.error(`OPENCODE_BIN does not exist: ${OPENCODE_BIN}`)
   process.exit(2)
@@ -130,7 +132,7 @@ try {
   }
 
   await scenario("ordinary", async () => {
-    const session = await newSession(client)
+    const session = await newSession(client, "real benchmark", sessionModel)
     await client.session.prompt({
       sessionID: session.id,
       text: `${OBJECTIVE}. Verify it yourself before you finish.`,
@@ -140,7 +142,7 @@ try {
   })
 
   await scenario("native-goal", async () => {
-    const session = await newSession(client)
+    const session = await newSession(client, "real benchmark", sessionModel)
     await client.session.command({ sessionID: session.id, name: "goal", text: OBJECTIVE })
     const goalRpc = client.rpc(NativeGoalRpc)
     const goal = await waitFor(async () => {
@@ -151,8 +153,8 @@ try {
   })
 
   await scenario("persistent", async () => {
-    const session = await newSession(client)
-    await persistentCommand(client, session.id, `${OBJECTIVE}. --check "${VERIFY}" --max-iterations 12`)
+    const session = await newSession(client, "real benchmark", sessionModel)
+    await persistentCommand(client, session.id, `${OBJECTIVE}. --check ${JSON.stringify(VERIFY)} --max-iterations 12`)
     const run = await waitFor(async () => {
       const state = await runState(client, session.id)
       return state && ["COMPLETED", "FAILED", "PAUSED", "CANCELLED", "BLOCKED", "PAUSED"].includes(state.state)
@@ -169,7 +171,7 @@ try {
   })
 
   await scenario("ralph-loop", async () => {
-    const session = await newSession(client)
+    const session = await newSession(client, "real benchmark", sessionModel)
     let prompts = 0
     for (let turn = 0; turn < RALPH_TURNS; turn++) {
       prompts++

@@ -141,29 +141,48 @@ export function parseBudgetValue(key: string, raw: string): number | undefined {
   return parseDuration(trimmed)
 }
 
-/** Split on whitespace while keeping quoted runs together. */
+/**
+ * Split on whitespace while keeping quoted runs together.
+ * An apostrophe inside a word is literal. Single-quoted values preserve shell
+ * quotes/backslashes; double-quoted values accept escaped double quotes and backslashes.
+ */
 export function tokenize(text: string): string[] {
   const tokens: string[] = []
   let current = ""
   let quote: string | undefined
-  for (const char of text) {
+  let started = false
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index]!
     if (quote) {
-      if (char === quote) quote = undefined
-      else current += char
+      const next = text[index + 1]
+      if (quote === '"' && char === "\\" && (next === '"' || next === "\\")) {
+        current += next
+        index++
+      } else if (char === quote) {
+        quote = undefined
+      } else {
+        current += char
+      }
       continue
     }
-    if (char === '"' || char === "'") {
+    // Keep support for inline values such as external:"gh run list"@5m
+    // and key='value', while leaving user's and users' intact.
+    if (char === '"' || (char === "'" && (!started || current.endsWith("=") || current.endsWith(":")))) {
       quote = char
+      started = true
       continue
     }
     if (/\s/.test(char)) {
-      if (current) tokens.push(current)
+      if (started) tokens.push(current)
       current = ""
+      started = false
       continue
     }
     current += char
+    started = true
   }
-  if (current) tokens.push(current)
+  if (quote) throw new Error("Unterminated quoted value. Close the quote before starting Persistent Mode.")
+  if (started) tokens.push(current)
   return tokens
 }
 

@@ -32,6 +32,42 @@ describe("command parser", () => {
     expect(parsed.options.autoResumeAfterRestart).toBe(true)
   })
 
+  it("preserves apostrophes in objectives without swallowing check or budget flags", () => {
+    for (const objective of ["Fix the user's profile", "Fix the users' profiles", "Don't break the API"]) {
+      const parsed = parseCommand(objective + ' --check "npm test" --max-iterations 3', context)
+      expect(parsed.kind).toBe("start")
+      if (parsed.kind !== "start") throw new Error("expected start")
+      expect(parsed.options.objective).toBe(objective)
+      expect(parsed.options.checks).toEqual([expect.objectContaining({ target: "npm test", required: true })])
+      expect(parsed.options.budgets?.maxIterations).toBe(3)
+    }
+  })
+
+  it("preserves nested shell quotes in verification commands and parses trailing flags", () => {
+    const verify = 'test -f REAL_BENCH.txt && [ "$(cat REAL_BENCH.txt)" = done ]'
+    for (const argument of ["'" + verify + "'", JSON.stringify(verify)]) {
+      const parsed = parseCommand("Create REAL_BENCH.txt --check " + argument + " --max-iterations 12", context)
+      if (parsed.kind !== "start") throw new Error("expected start")
+      expect(parsed.options.objective).toBe("Create REAL_BENCH.txt")
+      expect(parsed.options.checks).toEqual([expect.objectContaining({ target: verify, required: true })])
+      expect(parsed.options.budgets?.maxIterations).toBe(12)
+    }
+  })
+
+  it("preserves escaped backslashes and literal apostrophes in quoted values", () => {
+    const verify = String.raw`node -e "console.log('C:\\temp')"`
+    const parsed = parseCommand("verify the path --check " + JSON.stringify(verify), context)
+    if (parsed.kind !== "start") throw new Error("expected start")
+    expect(parsed.options.checks).toEqual([expect.objectContaining({ target: verify, required: true })])
+    expect(tokenize("settings logLevel='debug'")).toEqual(["settings", "logLevel=debug"])
+    expect(tokenize("watch --rest external:'gh run list'@5m")).toEqual(["watch", "--rest", "external:gh run list@5m"])
+  })
+
+  it("rejects unterminated quoted values instead of swallowing trailing flags", () => {
+    expect(() => parseCommand('Fix the profile --check "npm test --max-iterations 3', context)).toThrow(/unterminated/i)
+    expect(() => parseCommand("Fix the profile --check 'npm test --max-iterations 3", context)).toThrow(/unterminated/i)
+  })
+
   it("parses rest conditions", () => {
     const parsed = parseCommand("wait for the build --rest file:build/status.json", context)
     expect(parsed.kind).toBe("start")
@@ -81,6 +117,9 @@ describe("command parser", () => {
     expect(edit).toEqual({ kind: "edit", text: "migrate everything to Rust" })
     const steer = parseCommand("steer prefer smaller diffs", context)
     expect(steer).toEqual({ kind: "steer", text: "prefer smaller diffs" })
+    expect(parseCommand("steer don't change the API --priority", context)).toEqual({
+      kind: "steer", text: "don't change the API", priority: "priority",
+    })
   })
 
   it("clamps the history limit", () => {

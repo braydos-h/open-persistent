@@ -160,8 +160,8 @@ export async function startServer(project, port, extraEnv = {}) {
   throw new Error(`OpenCode server did not start:${spawnError ? ` ${spawnError.message}` : ""}\n${log.slice(-4_000)}`)
 }
 
-export async function newSession(client, title = "integration") {
-  return client.session.create({ title, model: { providerID: "mock", id: "mock-model" } })
+export async function newSession(client, title = "integration", model = { providerID: "mock", id: "mock-model" }) {
+  return client.session.create({ title, model })
 }
 
 export function waitFor(predicate, timeoutMs, intervalMs = 250) {

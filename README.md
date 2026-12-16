@@ -79,7 +79,7 @@ Requires OpenCode **2.4+**. The integration suite is pinned to **2.5.1**. See
 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 ```bash
-git clone <this repo> opencode-persistent
+git clone https://github.com/braydos-h/open-persistent.git opencode-persistent
 cd opencode-persistent
 npm install
 npm run build
@@ -182,6 +182,15 @@ Start flags:
                            git[:path] | external:"gh run list"@5m | mcp:ci/check_failed |
                            github-issue:owner/repo#12@5m | github-pr:owner/repo#12@5m |
                            ci:owner/repo@5m | process:name@5m
+```
+
+Use single or double quotes around option values containing spaces. For a shell check containing
+double quotes, wrap the check in single quotes or escape the inner double quotes as `\"`
+inside a double-quoted value. Inside double quotes, `\\` represents a literal backslash.
+
+```text
+/persistent Fix the user's profile --check "npm test" --max-iterations 3
+/persistent Create READY.txt --check 'test "$(cat READY.txt)" = done' --max-iterations 12
 ```
 
 Project configuration lives in `.opencode/persistent.json`, global configuration in
