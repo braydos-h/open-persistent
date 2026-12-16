@@ -4,11 +4,14 @@ This is the reproducible end-to-end demonstration used to validate the implement
 paid model API: a deterministic OpenAI-compatible mock provider stands in for the worker and the
 reviewer.
 
-## Demo video
+## Demo videos
 
-[**Watch the demo video**](demo.mp4) (56 s, 1920×1080) — recorded against real OpenCode 2.5.1 with
-the deterministic mock provider: autonomous completion with check-gated verification and a reviewer
-verdict, followed by a resting run that spends zero tokens until a file wakes it.
+- [**Long demo**](demo.mp4) (58 s, 1920×1080) — recorded against real OpenCode 2.5.1 with the
+  deterministic mock provider: autonomous completion with check-gated verification and a reviewer
+  verdict, followed by a resting run that spends zero tokens until a file wakes it.
+- [**15-second short**](demo-short.mp4) (15 s, 1920×1080) — condensed cut covering the same two
+  beats: one command with host-verified completion, then a zero-token resting run woken by a file.
+  Silent, suitable for sharing.
 
 ## Prerequisites
 
