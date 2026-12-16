@@ -4,6 +4,8 @@
 host keeps the goal alive, verifies progress, rests without spending tokens, survives a server
 restart, and stops when the work is verified. Model-agnostic, local-first, Apache-2.0.
 
+[**▶ Watch the 15-second demo**](docs/demo-short.mp4) · [Long demo (58 s)](docs/demo.mp4)
+
 ```text
 /persistent Migrate this repository from JavaScript to TypeScript. Preserve behaviour, enable
 strict mode, remove unsafe `any`s, and continue until the full test suite and typecheck pass.
@@ -267,7 +269,7 @@ disabled.
 - [docs/LIMITATIONS.md](docs/LIMITATIONS.md) — what it does not do
 - [docs/CHECKLIST.md](docs/CHECKLIST.md) — item-by-item audit against the requested Persistent Mode checklist
 - [docs/REVIEW.md](docs/REVIEW.md) — 2026-12-13 production-readiness review: confirmed bugs, fixes and test evidence
-- [docs/DEMO.md](docs/DEMO.md) — reproducible demonstration, observed results and [demo video](docs/demo.mp4)
+- [docs/DEMO.md](docs/DEMO.md) — reproducible demonstration, observed results and demo videos ([long](docs/demo.mp4), [15 s short](docs/demo-short.mp4))
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — benchmark method, numbers and caveats
 
 ## Licence
