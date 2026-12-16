@@ -37,12 +37,17 @@ try {
   // --- Scenario A: autonomous completion -------------------------------------------------
   {
     const session = await newSession(client)
-    await command(client, session.id, `Create COMPLETED.txt --check "${fileCheckCommand("COMPLETED.txt")}" --max-iterations 8`)
+    const objective = "Create COMPLETED.txt for the user's task"
+    const check = fileCheckCommand('"COMPLETED.txt"')
+    await command(client, session.id, `${objective} --check ${JSON.stringify(check)} --max-iterations 8`)
     const run = await waitFor(async () => {
       const state = await runState(client, session.id)
       return state && ["COMPLETED", "FAILED", "PAUSED", "CANCELLED", "BLOCKED"].includes(state.state) ? state : undefined
     }, 90_000)
     results.completion = {
+      objective: run.objective.current,
+      configuredChecks: run.verification.checks,
+      maxIterations: run.budgets.maxIterations,
       state: run.state,
       iteration: run.iteration,
       stop: run.stopReason?.code ?? null,

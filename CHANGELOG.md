@@ -7,6 +7,11 @@ semantic versioning. `0.x` releases may change internal APIs.
 
 ### Fixed
 
+- Command parsing preserves apostrophes in objectives, accepts escaped quotes in verification
+  commands, and rejects unclosed quotes before starting a run. The opt-in real-model benchmark
+  passes its full shell check through the command parser and creates sessions using the requested
+  model instead of the mock provider.
+- The README provides a copyable repository clone command and examples of quoted checks.
 - **TUI no longer shows `[object Object]`.** The OpenCode RPC client throws plain
   `{ type, message }` objects, and `String(error)` rendered them as `[object Object]`. All
   user-facing error paths now extract the message (`src/core/errors.ts`). The TUI also retries
